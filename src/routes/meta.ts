@@ -110,6 +110,7 @@ export function registerMetaRoutes(app: FastifyInstance): void {
 
     return {
       status: 'ok',
+      service: settings.appName,
       version: settings.appVersion,
       providers: providerStatus,
     };

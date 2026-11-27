@@ -7,14 +7,17 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   type AuthRecord,
   type CapturedCookie,
+  authFileCandidates,
   authFilePath,
   cookieFingerprint,
   decodeJwt,
   getCookieValue,
   isAuthAvailable,
+  legacyAuthFilePath,
   listAccounts,
   loadAuth,
   normalizeCookies,
+  removeAuthAccount,
   updateAuthBearer,
   updateAuthRecord,
 } from '../../src/browser/credentials.js';
@@ -434,5 +437,73 @@ describe('updateAuthRecord', () => {
     const file = seed('rec4', { bearer: 'A', cookies: [cookie('a', '1')] });
     expect(updateAuthRecord('deepseek', 'rec4', { cookies: [cookie('b', '2')] }, dir)).toBe(true);
     expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+});
+
+/**
+ * ⭐ 旧格式单文件的账号必须**能删掉**（2026-11-27 用户实测：GLM 的账号删不掉）。
+ *
+ * `listAccounts()` 在 `auth/{platform}/` 里没有 `*.json` 时会回退到
+ * `auth/{platform}.json` 并报出虚拟账号 `default`；但旧删除逻辑只算
+ * `auth/{platform}/default.json`（不存在）→ 永远「文件不存在」→ 菜单里的账号删不掉。
+ */
+describe('removeAuthAccount / authFileCandidates', () => {
+  /** 本 describe 自带一份，避免依赖其它 describe 内的同名 helper。 */
+  const cookie = (name: string, value: string): CapturedCookie => ({
+    name,
+    value,
+    domain: 'chatglm.cn',
+    path: '/',
+  });
+
+  const writeLegacy = (platform: string, authDir: string): string => {
+    const file = legacyAuthFilePath(platform, authDir);
+    mkdirSync(join(authDir), { recursive: true });
+    writeFileSync(file, JSON.stringify({ cookies: [cookie('a', '1')] }), 'utf8');
+    return file;
+  };
+
+  it('default 会同时给出「新格式」与「旧单文件」两个候选', () => {
+    const candidates = authFileCandidates('chatglm', 'default', dir);
+    expect(candidates[0]).toBe(authFilePath('chatglm', 'default', dir));
+    expect(candidates[1]).toBe(legacyAuthFilePath('chatglm', dir));
+  });
+
+  it('非 default 账号不包含旧单文件（旧格式只承载 default）', () => {
+    expect(authFileCandidates('chatglm', 'acc2', dir)).toEqual([
+      authFilePath('chatglm', 'acc2', dir),
+    ]);
+  });
+
+  it('⭐ 只有旧单文件时也能删（这是「删不掉」的根因）', () => {
+    const legacy = writeLegacy('chatglm', dir);
+    // listAccounts 报出虚拟账号 default
+    expect(listAccounts('chatglm', dir)).toEqual(['default']);
+
+    const result = removeAuthAccount('chatglm', 'default', dir);
+
+    expect(result.deleted).toEqual([legacy]);
+    // 删完之后菜单里就不再有这个平台
+    expect(listAccounts('chatglm', dir)).toEqual([]);
+  });
+
+  it('新旧文件同时存在 → 两个都删（不留下能被回退读到的旧文件）', () => {
+    const legacy = writeLegacy('chatglm', dir);
+    const modern = authFilePath('chatglm', 'default', dir);
+    mkdirSync(join(dir, 'chatglm'), { recursive: true });
+    writeFileSync(modern, JSON.stringify({ cookies: [cookie('b', '2')] }), 'utf8');
+
+    const result = removeAuthAccount('chatglm', 'default', dir);
+
+    expect(result.deleted.sort()).toEqual([legacy, modern].sort());
+  });
+
+  it('都不存在 → deleted 为空（调用方据此报错）', () => {
+    expect(removeAuthAccount('chatglm', 'nope', dir)).toEqual({
+      deleted: [],
+      missing: [
+        authFilePath('chatglm', 'nope', dir),
+      ],
+    });
   });
 });

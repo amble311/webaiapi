@@ -17,7 +17,7 @@
  * 详见 `docs/hard-constraints.md`。
  */
 import { analyzeRequest, assessCalls } from './progress.js';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
@@ -43,6 +43,7 @@ import {
 } from '../log/debug-logger.js';
 import { logger } from '../log/logger.js';
 import { logError } from '../log/error-log.js';
+import { RequestMetrics } from '../log/request-metrics.js';
 import { getLastRawSse } from '../providers/chatglm-sse.js';
 import type { ChatRequest } from '../providers/base.js';
 import {
@@ -81,7 +82,14 @@ import {
   type ToolDefinition,
 } from '../types/message.js';
 import type { ChatCompletionRequest } from '../types/openai.js';
-import { errorMessage, PlatformUnavailableError } from '../utils/errors.js';
+import { errorMessage, openAiErrorOf, PlatformUnavailableError } from '../utils/errors.js';
+import {
+  deriveConversationId,
+  deriveTurnKey,
+  turnIdOf,
+  type SessionKeyMessage,
+} from '../utils/session-key.js';
+import { pairingChanged, repairToolPairs } from '../tools/pairing.js';
 import { buildReparseInput, streamWithFailover } from './failover.js';
 import {
   BROWSER_PROMPT_MAX_LEN,
@@ -105,7 +113,7 @@ import {
   schedulePrecompress,
   shrinkPromptViaCompression,
 } from './compress.js';
-import { DONE, contentChunk, roleChunk, toolCallsChunk } from './sse.js';
+import { DONE, contentChunk, roleChunk, sseData, toolCallsChunk } from './sse.js';
 
 /* ==================================================================== */
 /* 类型                                                                */
@@ -147,11 +155,22 @@ export interface PreparedRequest {
 /**
  * 入场准备：日志 → 会话 ID → 工作目录 → 工具文本 → 轮数上限 → 提示词 → 压缩。
  */
+/**
+ * 生成请求 ID（`chatcmpl-<12 hex>`）。
+ *
+ * 独立导出：路由层需要**在准备阶段之前**拿到它 —— 响应头 `X-Request-Id`
+ * 必须与日志里的 ID 一致，否则用户报障时对不上任何一条日志。
+ */
+export function newRequestId(): string {
+  return `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+}
+
 export async function preparePrompt(
   rawRequest: ChatCompletionRequest,
   request: FastifyRequest,
+  options: { requestId?: string } = {},
 ): Promise<PrepareResult> {
-  const requestId = `chatcmpl-${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  const requestId = options.requestId ?? newRequestId();
 
   // 记录「最近一次收到请求」的时间：后台预压缩靠它判断该不该让位
   markRequestTs();
@@ -165,6 +184,18 @@ export async function preparePrompt(
 
   const messages = rawRequest.messages as unknown as MessageLike[];
   const messageDicts = messages.map((m) => messageToDict(m as ChatMessage));
+
+  /* 提示词卫生：合并「背靠背的 tool_calls」、重排结果块、剔除孤儿配对。
+   * ⚠️ 只用于**拍平成提示词**；`getSessionDelta` / `rememberSessionSend` 的书签
+   * 口径仍用原始消息，否则增量基准会漂移。 */
+  const pairing = repairToolPairs(messageDicts);
+  if (pairingChanged(pairing)) {
+    logger.warn(
+      `[tool_calls] 提示词配对修复：合并 ${pairing.merged} 条、重排 ${pairing.repacked} 组、` +
+        `删除孤儿调用 ${pairing.droppedCalls} 个 / 结果 ${pairing.droppedResults} 条`,
+    );
+  }
+  const promptMessages = pairing.messages;
 
   logClientRequest({
     requestId,
@@ -217,16 +248,16 @@ export async function preparePrompt(
   let messageText = lastMessageDict ? getTextContent(lastMessageDict.content) : '';
 
   /* ===== conversation_id =====
-   * 优先用客户端传入，否则基于首条 user 消息 hash。
+   * 优先用客户端传入，否则由 `deriveConversationId` 派生
+   * （system 文本 + 首个可签名 user 消息，含多模态签名）。
+   *
    * ⚠️ 必须在构建提示词**之前**算出来：会话复用（只补发增量）靠它判断
-   *    这批消息是否属于同一个网页会话。 */
+   *    这批消息是否属于同一个网页会话。
+   * ⚠️ 派生不出稳定键时返回 null（**不**退化成常量 hash）—— 否则所有
+   *    「纯空消息」会话会共用同一条历史与网页会话。 */
   let conversationId: string | null = rawRequest.conversation_id ?? null;
-  if (!conversationId && messages.length > 1) {
-    const firstUser = messages.find((m) => messageToDict(m as ChatMessage).role === 'user');
-    if (firstUser) {
-      const firstContent = getTextContent(messageToDict(firstUser as ChatMessage).content);
-      conversationId = `conv-${createHash('md5').update(firstContent, 'utf8').digest('hex').slice(0, 12)}`;
-    }
+  if (!conversationId) {
+    conversationId = deriveConversationId(messageDicts);
   }
 
   /* ===== 工作目录 =====
@@ -388,7 +419,8 @@ export async function preparePrompt(
   /* ===== 提示词拼装 ===== */
   let roundInstruction = ''; // 工具结果后的附加指令（增量提示词也要带上）
   if (messages.length > 1 || toolsText) {
-    const contextText = formatMessagesAsText(messages as unknown as ChatMessage[]);
+    // 用**修复过配对**的消息拍平（见上方 pairing 的说明）。
+    const contextText = formatMessagesAsText(promptMessages);
     messageText = toolsText ? `${toolsText}\n\n${contextText}` : contextText;
 
     if (toolRoundCount > 0) {
@@ -959,7 +991,11 @@ export async function parseAndRecoverToolCalls(params: {
     }
     if (current.length > 0) {
       // 未知工具名过滤：AI 编造的工具名（如 "工具名称"）客户端无法执行
-      const unknown = filterUnknownToolCalls(current, tools);
+      /* ⚠️ 必须把本请求的 `toolMaps` 传进去：
+       * 名字兜底要靠它携带的**参数面**校验语义（`names.ts::schemaLooksLikeKind`）。
+       * 不传 = props 为空 = 退回「只看名字」，`write_file` 又会被解析成 `memory_write`
+       * （2026-11-21 实测：改了解析函数却漏了这个调用点，用户复测仍报错）。 */
+      const unknown = filterUnknownToolCalls(current, tools, toolMaps);
       current = unknown.valid;
       droppedNames.push(...unknown.dropped.map((tc) => tc.function?.name ?? ''));
       droppedUnknownCalls.push(
@@ -1346,6 +1382,8 @@ export async function* streamChatCompletion(
   prepared: PreparedRequest,
   modelRouter = getModelRouter(),
   historyDb = getHistoryDb(),
+  /** 本次请求的指标收集器（可选；由路由层创建并最终 `finish`）。 */
+  metrics?: RequestMetrics,
 ): AsyncGenerator<string> {
   const { requestId, request: rawRequest, conversationId, messageText, rawMessageText } = prepared;
   const model = rawRequest.model;
@@ -1378,6 +1416,7 @@ export async function* streamChatCompletion(
       chatRequest,
       historyDb,
       requestId,
+      metrics,
     )) {
       currentPlatform = platform;
       fullResponse += chunk.content ?? '';
@@ -1423,14 +1462,18 @@ export async function* streamChatCompletion(
         logger.warn(
           '[tool_calls] 空响应（首轮无正文、兜底轮也没恢复出内容）：如实告知客户端后结束',
         );
-        yield contentChunk({
-          id: requestId,
-          model,
-          role: 'assistant',
-          // ⚠️ 与原生对齐：不写「[平台] …」这类内部前缀（平台名在日志里）。
-          content: EMPTY_RESPONSE_NOTICE,
+        /* ⚠️ 走 error 帧而不是 assistant content（2026-11-20）：
+         * 写进正文会被客户端当作模型说的话存进历史，下一轮再喂回去，
+         * 而且客户端会认为「这一轮成功结束了」，不会重试。 */
+        metrics?.setOutcome('empty');
+        metrics?.setFinishReason('stop');
+        yield sseData({
+          error: {
+            message: EMPTY_RESPONSE_NOTICE,
+            type: 'upstream_error',
+            code: 'empty_response',
+          },
         });
-        yield contentChunk({ id: requestId, model, content: '', finishReason: 'stop' });
         yield DONE;
 
         /* ⚠️ 早退也必须留痕（2026-10-16 排查时踩到）：
@@ -1487,6 +1530,7 @@ export async function* streamChatCompletion(
         chatRequest,
         historyDb,
         requestId,
+        metrics,
       )) {
         currentPlatform = platform;
         fullResponse += chunk.content ?? '';
@@ -1526,6 +1570,8 @@ export async function* streamChatCompletion(
     }
 
     const finishReason = parsedToolCalls.length > 0 ? 'tool_calls' : 'stop';
+    metrics?.setOutcome('ok');
+    metrics?.setFinishReason(finishReason);
     logger.info(`[${requestId}] ========== 响应完成 ==========`);
     logger.info(
       `[${requestId}] 平台: ${currentPlatform}, 完成原因: ${finishReason}, ` +
@@ -1578,7 +1624,24 @@ export async function* streamChatCompletion(
     );
     debugLogError(requestId, `[error:${errorId}] ${message}`, `平台=${currentPlatform}, 已收到=${fullResponse.length}字符`);
     logApiError(requestId, message, `平台=${currentPlatform}, 已收到=${fullResponse.length}字符`);
-    yield contentChunk({ id: requestId, model, content: `[ERROR] ${message}`, finishReason: 'stop' });
+    /* ⚠️ HTTP 头已经发出（200 + SSE），改不了状态码 —— 但**必须**用 error 帧
+     * 而不是 assistant content：正文里的 `[ERROR] …` 会被客户端存进历史，
+     * 下一轮又被当成「模型说过的话」喂回去。 */
+    const failure = openAiErrorOf(error);
+    metrics?.setOutcome('error');
+    metrics?.setFinishReason('error');
+    metrics?.setStatus(failure.statusCode);
+    yield sseData({
+      error: {
+        message: failure.message,
+        type: failure.type,
+        code: failure.code,
+        // 有冷却窗口时告诉客户端「等多久再试」，避免立即重试继续撞墙。
+        ...(failure.retryAfterSeconds !== undefined
+          ? { retry_after: Math.max(1, Math.round(failure.retryAfterSeconds)) }
+          : {}),
+      },
+    });
     yield DONE;
   }
 }
@@ -1598,6 +1661,8 @@ export async function nonStreamChatCompletion(
   prepared: PreparedRequest,
   modelRouter = getModelRouter(),
   historyDb = getHistoryDb(),
+  /** 本次请求的指标收集器（可选；由路由层创建并最终 `finish`）。 */
+  metrics?: RequestMetrics,
 ): Promise<Record<string, unknown>> {
   const { requestId, request: rawRequest, conversationId, messageText, rawMessageText } = prepared;
   const model = rawRequest.model;
@@ -1628,6 +1693,7 @@ export async function nonStreamChatCompletion(
       chatRequest,
       historyDb,
       requestId,
+      metrics,
     )) {
       currentPlatform = platform;
       fullResponse += chunk.content ?? '';
@@ -1714,6 +1780,9 @@ export async function nonStreamChatCompletion(
 
     schedulePrecompress(rawMessageText, conversationId, modelRouter, model, historyDb, requestId);
 
+    metrics?.setOutcome('ok');
+    metrics?.setFinishReason(outcome.finishReason);
+
     return {
       id: requestId,
       object: 'chat.completion',
@@ -1737,6 +1806,9 @@ export async function nonStreamChatCompletion(
     const message = errorMessage(error);
     await requestPool.markFailed(requestId, message);
     logApiError(requestId, message, `模型=${model}, 平台=${currentPlatform}`);
+    metrics?.setOutcome('error');
+    metrics?.setFinishReason('error');
+    metrics?.setStatus(openAiErrorOf(error).statusCode);
     throw error;
   }
 }
@@ -1771,28 +1843,52 @@ export function registerChatRoutes(app: import('fastify').FastifyInstance): void
     }
     const body = parsed.data as ChatCompletionRequest;
 
+    /* ===== 请求 ID 与指标 =====
+     * ID 必须**先**生成：响应头 `X-Request-Id` 要与日志/归档里的 ID 一致，
+     * 否则用户报障时拿着一串 ID 也搜不到任何记录。 */
+    const requestId = newRequestId();
+    reply.header('x-request-id', requestId);
+
+    const turnKey = deriveTurnKey((body.messages ?? []) as SessionKeyMessage[]);
+    const metrics = new RequestMetrics({
+      requestId,
+      model: body.model,
+      stream: Boolean(body.stream),
+      turnId: turnIdOf(turnKey),
+      clientIp: request.ip,
+      userAgent:
+        typeof request.headers['user-agent'] === 'string' ? request.headers['user-agent'] : '',
+    });
+
     try {
-      const result = await preparePrompt(body, request);
+      const result = await preparePrompt(body, request, { requestId });
 
       // ===== 轮数上限截停 =====
       if (result.kind === 'limit_exceeded') {
+        metrics.setOutcome('limit');
+        metrics.setFinishReason('stop');
         if (body.stream) {
           reply.raw.writeHead(200, {
             'content-type': 'text/event-stream; charset=utf-8',
             'cache-control': 'no-cache',
             connection: 'keep-alive',
             'x-accel-buffering': 'no',
+            // hijack 后 Fastify 的 reply.header 不再生效，必须手写。
+            'x-request-id': requestId,
+            'x-service': settings.appName,
           });
           reply.hijack();
           reply.raw.write(
-            contentChunk({ id: 'limit', model: body.model, role: 'assistant', content: result.message }),
+            contentChunk({ id: requestId, model: body.model, role: 'assistant', content: result.message }),
           );
           reply.raw.write(DONE);
           reply.raw.end();
+          metrics.finish();
           return reply;
         }
+        metrics.finish();
         return reply.code(200).send({
-          id: 'limit',
+          id: requestId,
           object: 'chat.completion',
           created: Math.floor(Date.now() / 1000),
           model: body.model,
@@ -1816,31 +1912,56 @@ export function registerChatRoutes(app: import('fastify').FastifyInstance): void
           connection: 'keep-alive',
           // 反向代理（nginx）默认会缓冲响应，SSE 必须显式关闭缓冲
           'x-accel-buffering': 'no',
+          // hijack 后 Fastify 的 reply.header 不再生效，必须手写。
+          'x-request-id': requestId,
+          'x-service': settings.appName,
         });
         reply.hijack();
 
         try {
-          for await (const piece of streamChatCompletion(prepared)) {
-            if (reply.raw.writableEnded) break;
+          for await (const piece of streamChatCompletion(prepared, undefined, undefined, metrics)) {
+            if (reply.raw.writableEnded) {
+              // 客户端中途走了：不是上游的错，指标里要能区分。
+              metrics.setOutcome('interrupted');
+              break;
+            }
             reply.raw.write(piece);
           }
         } catch (error) {
           logger.error(`[${prepared.requestId}] SSE 写出失败: ${errorMessage(error)}`);
+          metrics.setOutcome('error');
         } finally {
           if (!reply.raw.writableEnded) reply.raw.end();
+          metrics.finish();
         }
         return reply;
       }
 
       // ===== 非流式 =====
-      const response = await nonStreamChatCompletion(prepared);
+      const response = await nonStreamChatCompletion(prepared, undefined, undefined, metrics);
+      metrics.finish();
       return reply.code(200).send(response);
     } catch (error) {
       const message = errorMessage(error);
       logger.error(`聊天完成失败: ${message}`);
       debugLogError('unknown', message, `模型=${body.model}, 消息数=${body.messages.length}`);
       logApiError('unknown', message, `模型=${body.model}, 消息数=${body.messages.length}`);
-      return reply.code(500).send({ error: { message, type: 'server_error', code: 'internal_error' } });
+
+      /* 错误码/状态码由异常类型决定：
+       * - `PlatformUnavailableError` → 503（而不是 500），客户端据此退避重试；
+       * - 确定性失败（内容审核等）带 `retry-after` 反而误导，所以只在有值时下发。 */
+      const info = openAiErrorOf(error);
+      if (info.retryAfterSeconds !== undefined) {
+        reply.header('retry-after', String(Math.max(1, Math.round(info.retryAfterSeconds))));
+      }
+      metrics.setOutcome('error');
+      metrics.setFinishReason('error');
+      metrics.setStatus(info.statusCode);
+      metrics.finish();
+
+      return reply.code(info.statusCode).send({
+        error: { message: info.message, type: info.type, code: info.code },
+      });
     }
   });
 }

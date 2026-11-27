@@ -10,9 +10,11 @@ import {
   isAccountBusy,
   isAccountCooling,
   markAccountCooldown,
+  noteAccountUsed,
   resetAccountState,
   setAccountRole,
   transferAccountBusy,
+  wasAccountUsedRecently,
 } from '../../src/browser/manager.js';
 
 beforeEach(() => {
@@ -116,6 +118,45 @@ describe('⚠️ transferAccountBusy（换号必须转移，否则旧账号 busy
     transferAccountBusy('chatglm', 'acc1', '');
     expect(isAccountBusy('chatglm', 'acc1')).toBe(true);
     expect(isAccountBusy('chatglm', 'acc2')).toBe(false);
+  });
+});
+
+/**
+ * ⭐ 「最近用过」标记（2026-11-21）。
+ *
+ * 会话保鲜据此跳过热账号：同一账号同时开两个浏览器（服务页 + 保鲜页）
+ * 可能被平台顶掉/轮换会话，表现为「刚还能用，重启测一次就失效」。
+ */
+describe('wasAccountUsedRecently', () => {
+  it('从未用过 → false（可以保鲜）', () => {
+    expect(wasAccountUsedRecently('deepseek', 'acc1', 600)).toBe(false);
+  });
+
+  it('noteAccountUsed 之后 → true；窗口外 → false', () => {
+    noteAccountUsed('deepseek', 'acc1');
+
+    const at = Date.now();
+    expect(wasAccountUsedRecently('deepseek', 'acc1', 600, () => at)).toBe(true);
+    expect(wasAccountUsedRecently('deepseek', 'acc1', 600, () => at + 601_000)).toBe(false);
+  });
+
+  it('enterAccount 也算「使用过」（chatglm 只走这个入口）', () => {
+    enterAccount('chatglm', 'acc1');
+    expect(wasAccountUsedRecently('chatglm', 'acc1', 600)).toBe(true);
+    exitAccount('chatglm', 'acc1');
+    // 退出不会清掉使用时刻
+    expect(wasAccountUsedRecently('chatglm', 'acc1', 600)).toBe(true);
+  });
+
+  it('不同账号互不影响', () => {
+    noteAccountUsed('deepseek', 'acc1');
+    expect(wasAccountUsedRecently('deepseek', 'acc2', 600)).toBe(false);
+  });
+
+  it('resetAccountState 会清掉使用时刻', () => {
+    noteAccountUsed('deepseek', 'acc1');
+    resetAccountState();
+    expect(wasAccountUsedRecently('deepseek', 'acc1', 600)).toBe(false);
   });
 });
 

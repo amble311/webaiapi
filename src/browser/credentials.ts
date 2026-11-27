@@ -14,7 +14,7 @@
  * （默认值就是 `~/.ai-api/auth`，所以实际行为一致，但配置项从此真的生效）。
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { expandHome, settings } from '../config.js';
@@ -159,6 +159,54 @@ export function updateAuthRecord(
 /** 旧格式单文件路径（`{base}/{platform}.json`）。 */
 export function legacyAuthFilePath(platform: string, authDir?: string): string {
   return join(authBaseDir(authDir), `${platform}.json`);
+}
+
+/**
+ * 某个账号**实际可能占用**的凭证文件。
+ *
+ * ⚠️ 为什么需要（2026-11-27 用户实测「GLM 平台的账号删不掉」）：
+ * - `listAccounts()` 在目录里没有任何 `*.json` 时会回退到旧格式单文件，
+ *   报出一个虚拟账号 `default`；
+ * - 但删除逻辑原来只算 `auth/{platform}/{account}.json` —— 文件根本不在那儿，
+ *   于是永远「不存在，可能已被删除」，菜单里的账号也就永远删不掉。
+ *
+ * 返回值按「新格式优先、旧格式其次」排列，删除时应逐个 `existsSync` 处理。
+ */
+export function authFileCandidates(platform: string, accountId: string, authDir?: string): string[] {
+  const out = [authFilePath(platform, accountId, authDir)];
+  // 旧格式单文件只承载 `default` 账号（与 loadAuth 的兼容口径一致）
+  if (accountId === 'default') out.push(legacyAuthFilePath(platform, authDir));
+  return out;
+}
+
+/**
+ * 删除某账号的凭证文件（新格式 + 兼容的旧单文件）。
+ *
+ * @returns `deleted` 实际删掉的文件；`missing` 两个候选都不存在
+ */
+export function removeAuthAccount(
+  platform: string,
+  accountId: string,
+  authDir?: string,
+): { deleted: string[]; missing: string[] } {
+  const deleted: string[] = [];
+  const missing: string[] = [];
+
+  for (const file of authFileCandidates(platform, accountId, authDir)) {
+    if (!existsSync(file)) {
+      missing.push(file);
+      continue;
+    }
+    try {
+      rmSync(file, { force: true });
+      deleted.push(file);
+    } catch (error) {
+      logger.error(`[credentials] 删除 ${file} 失败: ${String(error)}`);
+      missing.push(file); // 归类为「没删成功」，调用方据此报错
+    }
+  }
+
+  return { deleted, missing };
 }
 
 /* ------------------------------------------------------------------ */

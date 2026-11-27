@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import type { ElementHandle, Page } from 'playwright';
 
 import {
-  accountCooldownRemaining,
+  accountCooldownInfo,
   clearAccountRole,
   enterAccount,
   exitAccount,
@@ -29,15 +29,23 @@ import {
   getChannelPage,
   injectResponseJs,
   invalidateBrowser,
+  isAccountAvailable,
+  isAccountBreakerOpen,
   isAccountBusy,
   loadCookies,
-  markAccountCooldown,
+  markAccountFailureHard,
+  markAccountFailureSoft,
+  markAccountSuccess,
   navigateTo,
   newWorkPage,
+  noteAccountBreakerFailure,
   peekPage,
   setAccountRole,
   transferAccountBusy,
 } from '../browser/manager.js';
+import { settings } from '../config.js';
+import { pageBelongsToPlatform } from '../browser/platforms.js';
+import { classifyFailure, verdictFor } from './failure.js';
 import { listAccounts, loadAuth } from '../browser/credentials.js';
 import { iife } from '../browser/js-eval.js';
 import { logger } from '../log/logger.js';
@@ -171,8 +179,12 @@ export class ChatGLMBrowserProvider extends BaseProvider {
 
   private readonly MAX_ROTATE_PER_REQUEST = 1;
 
-  /** 被平台限流后的账号冷却时长（实测约 1 分钟自动恢复，留余量取 120s）。 */
-  private readonly ROTATE_COOLDOWN = 120;
+  /*
+   * 被平台限流后的冷却时长不再写死在这里：
+   * 基础值 / 封顶 / 指数退避都在 `browser/cooldown-policy.ts`，
+   * 由 `ACCOUNT_COOLDOWN_SECONDS` / `ACCOUNT_COOLDOWN_MAX_SECONDS` 配置
+   * （实测约 1 分钟自动恢复，默认基础 120s、封顶 1h）。
+   */
 
   /**
    * 本轮是否撞到「平台限制提示」。由 `streamResponse` 设置，
@@ -358,6 +370,29 @@ export class ChatGLMBrowserProvider extends BaseProvider {
     if (this.channelKey) {
       await this.ensureChannelPage();
       return;
+    }
+
+    /* ⚠️ 共享页面可能被**另一个平台**导航走（deepseek / chatgpt 都用同一个 page）。
+     * 页面对象没关，但它已经不在 chatglm.cn 上了 —— 直接用会操作到别人的页面。
+     * 2026-11-21 实测：切到 chatgpt 再切回来，deepseek 侧直接判「登录态失效」。 */
+    if (
+      this.page !== null &&
+      !this.page.isClosed() &&
+      !pageBelongsToPlatform(PLATFORM, this.page.url())
+    ) {
+      logger.warn(
+        `[chatglm] 共享页面当前在 ${this.page.url()}（不属于 chatglm）→ 导航回聊天页`,
+      );
+      try {
+        await this.page.goto(CHAT_URL, { waitUntil: 'networkidle', timeout: 30000 });
+        await sleep(2000);
+      } catch (error) {
+        logger.warn(`[chatglm] 导航回 chatglm 失败: ${String(error)}`);
+      }
+      // 页面被换掉了：网页会话复用与注入标记全部作废
+      this.sessionKey = null;
+      this.sessionPage = null;
+      this.responseJsInjected = false;
     }
 
     if (!this.page) {
@@ -957,10 +992,11 @@ export class ChatGLMBrowserProvider extends BaseProvider {
             );
 
             // ⚠️ 这里**只记录**，交给 `chatStream` 决定：主通道还有别的账号时
-            //    换号重试（此时客户端什么都没收到，体验最好）；实在没得换才回传提示。
-            //    lastText 仍然置上，避免收尾的「兜底提取」重复取数。
+            //    换号重试（此时客户端什么都没收到，体验最好）；实在没得换才回传错误。
+            //    lastText 置成提示原文只是为了让下方的「兜底提取 / 零产出」判定短路
+            //    —— **它不会被当作正文发出去**（对外只走 error 帧）。
             this.lastLimitNotice = notice;
-            lastText = `[ChatGLM 平台限制] ${notice}`;
+            lastText = notice;
             break;
           }
         }
@@ -1121,7 +1157,14 @@ export class ChatGLMBrowserProvider extends BaseProvider {
       if (isBrowserConnectionError(error)) {
         invalidateBrowser(`${error instanceof Error ? error.name : 'Error'}: ${String(error)}`);
       }
-      yield { error: String(error) };
+      /* 这里是**以分片形式**回传失败（不是 throw），所以 `chatStream` 的 catch
+       * 不会经手；分类信息必须在这里附上，否则 failover 只能从文案里猜。
+       * 浏览器/网络类失败喂熔断计数（软限流走上面的 busy 分支，不混进来）。 */
+      const verdict = classifyFailure({ error });
+      if (verdict.kind === 'transient' || verdict.kind === 'unknown') {
+        noteAccountBreakerFailure(PLATFORM, this.accountId);
+      }
+      yield { error: String(error), metadata: { failure_kind: verdict.kind } };
     }
   }
 
@@ -1745,28 +1788,48 @@ export class ChatGLMBrowserProvider extends BaseProvider {
           yield response;
         }
 
-        // 没撞到平台限制 → 正常结束
-        if (!this.lastLimitNotice) break;
+        // 没撞到平台限制 → 本轮干净结束：清掉软冷却/连续计数/熔断器
+        if (!this.lastLimitNotice) {
+          markAccountSuccess(PLATFORM, this.accountId);
+          break;
+        }
 
         const notice = this.lastLimitNotice;
         this.lastLimitNotice = null;
 
-        // 被限流 → 当前账号进冷却（后面的请求不再优先用它）
-        markAccountCooldown(PLATFORM, this.accountId, this.ROTATE_COOLDOWN);
+        /*
+         * 被限流 → 当前账号进入**软冷却**（指数退避）。
+         *
+         * ⚠️ 与旧实现的差别：旧实现是固定 120s，且每次都重置；
+         * 现在的规则来自真实事故 ——
+         *   ① 连续命中要退避（否则每 2 分钟就去撞一次墙）；
+         *   ② **已经在冷却中就不再延长**（重试/并发探测不得把冷却越堆越厚）。
+         */
+        const verdict = verdictFor('rate_limit');
+        const cooldown = markAccountFailureSoft(PLATFORM, this.accountId, {
+          baseSeconds: settings.accountCooldownSeconds,
+          maxSeconds: settings.accountCooldownMaxSeconds,
+          reason: notice,
+        });
         logger.warn(
           `[chatglm] 账号 ${this.accountId} 撞到平台限制「${notice}」，` +
-            `标记冷却 ${this.ROTATE_COOLDOWN.toFixed(0)}s`,
+            `软冷却至 ${new Date(cooldown.until).toISOString()}（连续第 ${cooldown.streak} 次` +
+            `${cooldown.started ? '' : '，已在冷却中，不延长'}）`,
         );
 
         const target = canRotateHere ? this.pickRotateAccount(tried) : null;
         if (!target || rotations >= this.MAX_ROTATE_PER_REQUEST) {
-          // 没得换（只有一个账号 / 别的账号都在忙或在冷却）→ 回传提示，
-          // 让客户端至少知道发生了什么，而不是拿到空回复
-          logger.warn(`[chatglm] 没有可切换的账号（候选=${[...tried].join(',')}），回传平台限制提示`);
+          // 没得换（只有一个账号 / 别的账号都在忙或在冷却）→ 如实报错。
+          // ⚠️ 错误必须走 `error` 而不是正文：写进 content 会被客户端当成
+          //    模型说的话存进历史，下一轮再喂回去污染上下文。
+          logger.warn(`[chatglm] 没有可切换的账号（候选=${[...tried].join(',')}），回传平台限制错误`);
           yield {
-            content:
-              `[ChatGLM 平台限制] ${notice}。` +
-              '本次请求未得到回复，请稍等 1~2 分钟后重试。',
+            error: `${verdict.userMessage}（平台原文：${notice}）`,
+            metadata: {
+              failure_kind: verdict.kind,
+              // 让客户端知道「等多久再试」，而不是盲目重试
+              retry_after_seconds: Math.max(1, Math.round((cooldown.until - Date.now()) / 1000)),
+            },
           };
           break;
         }
@@ -1788,7 +1851,41 @@ export class ChatGLMBrowserProvider extends BaseProvider {
       }
     } catch (error) {
       logger.error(`流式聊天失败: ${String(error)}`);
-      yield { error: String(error) };
+
+      /* 失败处置：分类 → 罚号/熔断/直接报错。
+       * 内容审核、请求超长、页面结构变化都**不罚号**（不是账号的错），
+       * 而且会带 `failure_kind` 出去，让上层终止轮转。 */
+      const verdict = classifyFailure({ error });
+      let retryAfterSeconds: number | undefined;
+
+      if (verdict.penalize) {
+        const reason = `${verdict.kind}: ${String(error).slice(0, 120)}`;
+        if (verdict.cooldown === 'hard') {
+          markAccountFailureHard(PLATFORM, this.accountId, {
+            seconds: settings.accountCooldownMaxSeconds,
+            reason,
+          });
+          retryAfterSeconds = settings.accountCooldownMaxSeconds;
+        } else if (verdict.cooldown === 'soft') {
+          const cooldown = markAccountFailureSoft(PLATFORM, this.accountId, {
+            baseSeconds: settings.accountCooldownSeconds,
+            maxSeconds: settings.accountCooldownMaxSeconds,
+            reason,
+          });
+          retryAfterSeconds = Math.max(1, Math.round((cooldown.until - Date.now()) / 1000));
+        }
+      } else if (verdict.kind === 'transient' || verdict.kind === 'unknown') {
+        // 「不知道原因的失败」才喂熔断计数：软限流有权威恢复时刻，不该混进来。
+        noteAccountBreakerFailure(PLATFORM, this.accountId);
+      }
+
+      yield {
+        error: String(error),
+        metadata: {
+          failure_kind: verdict.kind,
+          ...(retryAfterSeconds !== undefined ? { retry_after_seconds: retryAfterSeconds } : {}),
+        },
+      };
     } finally {
       exitAccount(PLATFORM, this.accountId);
       if (useAux) await this.leaveAuxPage(savedPage);
@@ -1822,16 +1919,55 @@ export class ChatGLMBrowserProvider extends BaseProvider {
    * 被**闲置登记**（`role` 有记录但此刻不忙）占着的账号允许抢占 ——
    * 辅助通道会在下一次挑账号时自动避开它。
    */
-  private pickRotateAccount(exclude: ReadonlySet<string>): string | null {
+  private pickRotateAccount(
+    exclude: ReadonlySet<string>,
+    /** 是否允许「全冷却兜底」。进门前置换号不允许：那是拿另一个同样冷却的号白试。 */
+    allowFallback = true,
+  ): string | null {
+    const candidates: string[] = [];
     for (const acc of this.accountCandidates()) {
       if (exclude.has(acc)) continue;
-      if (accountCooldownRemaining(PLATFORM, acc) > 0) continue;
       if (isAccountBusy(PLATFORM, acc)) {
         logger.info(`[chatglm] 账号 ${acc} 正在被其他通道使用，跳过`);
         continue;
       }
-      return acc;
+      candidates.push(acc);
     }
+
+    // 第一优先：真正可用（不在冷却、不在熔断）
+    for (const acc of candidates) {
+      if (isAccountAvailable(PLATFORM, acc)) return acc;
+    }
+
+    /* ===== 全冷却兜底（2026-11-20）=====
+     * 所有账号都在冷却时，与其直接报错，不如挑**最早恢复**的那个再试一次：
+     * 冷却可能已经在上游侧结束（我们只是本地还标着），成功一次就自动清掉。
+     *
+     * 两条限制：
+     *   - **硬冷却不参与**（额度耗尽 / 登录态失效）：调了必然失败，纯浪费；
+     *   - **熔断中的不参与**：熔断语义是「连续出现无法解释的失败」，
+     *     立刻再撞一次只会把计数推得更高。
+     */
+    if (!allowFallback) return null;
+
+    let best: { acc: string; until: number } | null = null;
+    for (const acc of candidates) {
+      const info = accountCooldownInfo(PLATFORM, acc);
+      if (info.kind === 'hard' && info.remainingSeconds > 0) continue;
+      if (isAccountBreakerOpen(PLATFORM, acc)) continue;
+
+      const until = Date.now() + info.remainingSeconds * 1000;
+      if (best === null || until < best.until) best = { acc, until };
+    }
+
+    if (best !== null) {
+      logger.warn(
+        `[chatglm] 全账号冷却中，兜底尝试最早恢复的 ${best.acc}` +
+          `（剩 ${Math.round((best.until - Date.now()) / 1000)}s）`,
+      );
+      return best.acc;
+    }
+
     return null;
   }
 
@@ -1867,9 +2003,9 @@ export class ChatGLMBrowserProvider extends BaseProvider {
   /** 请求进门时，若当前账号还在冷却中就直接换号（省一轮注定失败的往返）。 */
   private async rotateIfCoolingOnEntry(request: ChatRequest): Promise<void> {
     if (!this.allowRotate) return;
-    if (accountCooldownRemaining(PLATFORM, this.accountId) <= 0) return;
+    if (isAccountAvailable(PLATFORM, this.accountId)) return;
 
-    const target = this.pickRotateAccount(new Set([this.accountId]));
+    const target = this.pickRotateAccount(new Set([this.accountId]), false);
     if (!target) {
       logger.info(
         `[chatglm] 账号 ${this.accountId} 仍在冷却中，但没有可切换的账号 → 继续使用`,

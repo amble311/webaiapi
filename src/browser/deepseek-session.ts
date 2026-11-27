@@ -70,7 +70,13 @@ export function probeSessionJs(): string {
       credentials: 'include',
       cache: 'no-store',
     });
-    if (!r.ok) return { path, hasToken: true, code: -1, token: '' };
+    /* ⚠️ 只有 401/403 才算「登录态失效」；429/5xx/网关拦截是**探测失败**（code=null
+     * → classify 归 unknown，不写「已失效」标记）。
+     * 旧实现一律返回 code=-1 → 一次 429 就把账号标死，只能重新登录（2026-11-21 修）。 */
+    if (!r.ok) {
+      const authFailed = r.status === 401 || r.status === 403;
+      return { path, hasToken: true, code: authFailed ? -1 : null, token: '' };
+    }
     const d = await r.json();
     const biz = (d && d.data && d.data.biz_data) || {};
     return {

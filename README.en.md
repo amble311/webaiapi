@@ -60,7 +60,11 @@ webaiapi start
 The server listens on `http://0.0.0.0:8631` by default; the OpenAI-compatible endpoints live under `/v1`:
 
 ```bash
-# health check
+# cheap health check (no page automation; safe for container/LB probes)
+curl -s http://localhost:8631/healthz
+# {"healthy":2,"total":2,"cooling":0,"service":"webaiapi","version":"x.y.z"}
+
+# per-platform login status (runs a full page probe; not for frequent polling)
 curl -s http://localhost:8631/v1/health
 
 # chat (non-streaming)
@@ -87,6 +91,7 @@ In your client set the base URL to `http://localhost:8631/v1`, put any string as
 | `webaiapi stop` | Stop a background-started service (reads the PID file written by `start`; `--force` to kill) |
 | `webaiapi model` | **Available model ids + client config suggestions** (`--json` for machine-readable) |
 | `webaiapi accounts` | Accounts and roles only (the authoritative view for multi-account) |
+| `webaiapi requests` | Query the request archive (who served it, how slow, ok/error; `--errors` / `--hours 24` / `--model` / `--json`) |
 | `webaiapi health` | Per-platform login status |
 | `webaiapi login [<platform>] [--account <id>]` | Log in and capture credentials (interactive if no args) |
 | `webaiapi logout [<platform>] [--account <id>]` | Delete an account's credentials (interactive if no args) |
@@ -164,6 +169,12 @@ Put these in a `.env` in the project directory, or pass them as environment vari
 | `CHATGLM_MAIN_ACCOUNT` | random | Pin the main-channel account |
 | `BROWSER_HEADLESS` | see implementation | `true` runs headless (for server deployments) |
 | `WEBAIAPI_SKIP_BROWSER_INSTALL` | — | Set to 1 to skip the install-time browser download |
+| `ACCOUNT_COOLDOWN_SECONDS` | `120` | Base cooldown after a rate limit (doubles on repeats) |
+| `ACCOUNT_COOLDOWN_MAX_SECONDS` | `3600` | Cap for the exponential backoff |
+| `ACCOUNT_BREAKER_THRESHOLD` / `ACCOUNT_BREAKER_SECONDS` | `3` / `600` | Circuit breaker threshold and base backoff |
+| `ACCOUNT_STATE_FILE` | `~/.ai-api/state/accounts.json` | Persist cooldowns/breakers across restarts |
+| `REQUEST_ARCHIVE_ENABLED` | `true` | Write `logs/requests.jsonl` (**metadata only**) |
+| `REQUEST_ARCHIVE_RETENTION_DAYS` / `REQUEST_ARCHIVE_MAX_MB` | `7` / `100` | Archive retention and size cap |
 
 Credentials, the history database and debug logs all live under `~/.ai-api/`.
 

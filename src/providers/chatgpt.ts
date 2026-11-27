@@ -23,6 +23,7 @@ import { logError } from '../log/error-log.js';
 import { evaluateFn, iife } from '../browser/js-eval.js';
 import { STEALTH_JS } from '../browser/stealth.js';
 import { disposeChannel, getChannelPage, loadCookies, peekPage } from '../browser/manager.js';
+import { pageBelongsToPlatform } from '../browser/platforms.js';
 import { PlatformUnavailableError } from '../utils/errors.js';
 import { BaseProvider, type ChatRequest, type ChatResponse } from './base.js';
 import { extractChatgptSse } from './chatgpt-sse.js';
@@ -687,7 +688,16 @@ export class ChatGptBrowserProvider extends BaseProvider {
 
   /** 页面 + cookie + 注入脚本 + 导航到首页（**不等编辑器**）。 */
   private async ensureSurface(): Promise<Page> {
-    if (this.page && !this.page.isClosed()) return this.page;
+    /* ⚠️ 共享页面可能被**另一个平台**导航走（chatglm / deepseek 共用同一个 page）。
+     * 只看 `isClosed()` 会拿到别人的页面 → 编辑器永远等不到 → 误判「页面不可用」。
+     * 页面不属于 chatgpt 时**不早退**，继续走下面的 openHome 把它导航回来。 */
+    if (
+      this.page &&
+      !this.page.isClosed() &&
+      pageBelongsToPlatform(PLATFORM, this.page.url())
+    ) {
+      return this.page;
+    }
 
     const channelPage = await getChannelPage(this.channelKey, PLATFORM, this.accountId).catch(
       () => null,

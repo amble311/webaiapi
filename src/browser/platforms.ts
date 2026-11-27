@@ -510,6 +510,27 @@ export function platformCookieDomains(platform: string): string[] {
 }
 
 /**
+ * 页面 URL 是否属于该平台。
+ *
+ * 用途：主通道的多个 Provider **共用同一个页面**（`peekPage()`）。哪个平台最后
+ * `navigateTo`，页面就停在谁的域名上。复用页面时只看 `isClosed()` 会让本平台
+ * 跑到别人的页面上做探测 → 误判「登录态失效」（2026-11-21 实测：
+ * 切到 chatgpt 再切回 deepseek，直接报「没有任何可用账号」）。
+ */
+export function pageBelongsToPlatform(platform: string, pageUrl: string): boolean {
+  if (!pageUrl || !/^https?:/i.test(pageUrl)) return false;
+  let host: string;
+  try {
+    host = new URL(pageUrl).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  return platformCookieDomains(platform).some(
+    (domain) => host === domain || host.endsWith(`.${domain}`),
+  );
+}
+
+/**
  * 只保留**与平台相关**的 cookie。
  *
  * ⚠️⚠️ 2026-10-19 实测（ChatGPT 走 Google 登录）：同一个 context 里会产生 **34 个

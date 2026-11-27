@@ -100,6 +100,9 @@ export type { SignatureReroute, ToolMaps } from './tools/names.js';
 
 export { buildToolCall } from './tools/build.js';
 
+export { pairingChanged, repairToolPairs, toolCallIdsOf } from './tools/pairing.js';
+export type { PairingRepairResult } from './tools/pairing.js';
+
 export { parseToolCallsFromText, rawDecodeJson } from './tools/parse.js';
 export type { ParseResult } from './tools/parse.js';
 
@@ -140,6 +143,15 @@ export type { BuildActionRecoveryPromptOptions } from './tools/prompts.js';
 
 export { Mutex } from './utils/mutex.js';
 export { computeIncremental, sanitizeMessage, truncateMessage } from './utils/text.js';
+export {
+  contentSignature,
+  deriveConversationId,
+  deriveTurnKey,
+  turnIdOf,
+} from './utils/session-key.js';
+export type { SessionKeyMessage } from './utils/session-key.js';
+export { openAiErrorOf } from './utils/errors.js';
+export type { OpenAiErrorInfo } from './utils/errors.js';
 
 export { SSE_CAPTURE_JS } from './browser/sse-capture.js';
 export { STEALTH_JS } from './browser/stealth.js';
@@ -174,40 +186,86 @@ export {
 export type { PlatformSpec } from './browser/platforms.js';
 
 export {
+  accountCooldownInfo,
   accountCooldownRemaining,
+  accountInFlight,
   accountKey,
   browserState,
   clearAccountRole,
+  clearAccountStateDirty,
   closeBrowser,
   disposeAllChannels,
   disposeSharedBrowser,
   enterAccount,
   exitAccount,
   getAccountRole,
+  getAccountStateSnapshot,
   getBrowser,
   getChannelPage,
   getPage,
   injectResponseJs,
   invalidateBrowser,
+  isAccountAvailable,
+  isAccountBreakerOpen,
   isAccountBusy,
   isAccountCooling,
+  isAccountStateDirty,
   loadCookies,
   markAccountCooldown,
+  markAccountFailureHard,
+  markAccountFailureSoft,
+  markAccountSuccess,
   navigateTo,
   newWorkPage,
+  noteAccountBreakerFailure,
+  noteAccountUsed,
   peekPage,
   resetAccountState,
+  restoreAccountState,
   setAccountRole,
   sweepOrphanBrowsers,
   transferAccountBusy,
+  wasAccountUsedRecently,
   writeAuthFile,
 } from './browser/manager.js';
-export type { SharedBrowser } from './browser/manager.js';
+export type {
+  AccountStateEntry,
+  BreakerOptions,
+  SharedBrowser,
+  SoftCooldownOptions,
+} from './browser/manager.js';
+
+export {
+  accountStateFileSize,
+  accountStatePath,
+  clearAccountStateFile,
+  loadAccountState,
+  saveAccountState,
+  startAccountStateFlush,
+} from './browser/account-state.js';
+export {
+  DEFAULT_BREAKER,
+  DEFAULT_SOFT_COOLDOWN,
+  emptyBreaker,
+  isBreakerOpen,
+  noteBreakerFailure,
+  remainingSeconds,
+  shouldStartSoftCooldown,
+  softCooldownMs,
+} from './browser/cooldown-policy.js';
+export type {
+  BreakerPolicy,
+  BreakerState,
+  CoolKind,
+  SoftCooldownPolicy,
+} from './browser/cooldown-policy.js';
 
 /* ---------------- Provider 层（M3） ---------------- */
 
 export { BaseProvider } from './providers/base.js';
 export type { ChatRequest, ChatResponse } from './providers/base.js';
+export { classifyFailure, verdictFor } from './providers/failure.js';
+export type { FailureKind, FailureVerdict } from './providers/failure.js';
 
 export {
   extractSseAll,
@@ -270,6 +328,22 @@ export {
   logToolCallResult,
 } from './log/debug-logger.js';
 
+export {
+  formatDuration,
+  formatMetricsLine,
+  RequestMetrics,
+} from './log/request-metrics.js';
+export type { RequestMetricsInit } from './log/request-metrics.js';
+export {
+  appendRequestRecord,
+  cleanupRequestArchive,
+  requestArchivePath,
+  requestArchiveSize,
+} from './log/request-archive.js';
+export type { RequestRecord } from './log/request-archive.js';
+export { parseTimeArg, queryRequestRecords } from './log/request-query.js';
+export type { RequestQuery, RequestQueryResult, RequestSummary } from './log/request-query.js';
+
 /* ---------------- 路由辅助（M4） ---------------- */
 
 export {
@@ -304,6 +378,7 @@ export {
 } from './routes/compress.js';
 export { DONE, contentChunk, roleChunk, sseData, toolCallsChunk } from './routes/sse.js';
 export {
+  newRequestId,
   nonStreamChatCompletion,
   parseAndRecoverToolCalls,
   preparePrompt,

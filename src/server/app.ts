@@ -25,11 +25,15 @@ import { getApiKeys, settings } from '../config.js';
 import { getHistoryDb } from '../controllers/history-db.js';
 import { getModelRouter } from '../controllers/router.js';
 import { resetApiLog } from '../log/api-logger.js';
+import { cleanupRequestArchive } from '../log/request-archive.js';
 import { removePidFileIfOwned, writePidFile } from './pidfile.js';
 import { startSessionRefreshLoop, stopSessionRefreshLoop } from './session-refresh.js';
 import { logger } from '../log/logger.js';
 import { ensureFirefox } from '../browser/ensure-firefox.js';
-import { disposeAllChannels, disposeSharedBrowser } from '../browser/manager.js';
+import { loadAccountState, startAccountStateFlush } from '../browser/account-state.js';
+import { listAccounts } from '../browser/credentials.js';
+import { PLATFORM_IDS } from '../browser/platforms.js';
+import { disposeAllChannels, disposeSharedBrowser, isAccountAvailable } from '../browser/manager.js';
 import { registerChatRoutes } from '../routes/chat.js';
 import { registerMetaRoutes, runStartupTasks, startPeriodicHistoryCleanup } from '../routes/meta.js';
 import { waitForBackgroundTasks } from '../routes/compress.js';
@@ -40,6 +44,12 @@ import { makeTimeoutHook } from './middleware/timeout.js';
 
 /** 关服时挂起的清理句柄。 */
 let periodicCleanup: { stop: () => void } | null = null;
+
+/** 账号状态（冷却/熔断）的周期落盘句柄。 */
+let accountStateFlush: { stop: () => void; flush: () => void } | null = null;
+
+/** 请求归档的周期清理定时器。 */
+let archiveCleanupTimer: NodeJS.Timeout | null = null;
 
 /**
  * 初始化 API Key 管理器。
@@ -85,6 +95,10 @@ export async function createApp(): Promise<FastifyInstance> {
 
   /* ===== CORS（手写，见文件头说明）===== */
   app.addHook('onRequest', async (request, reply) => {
+    /* 身份标识：同端口上可能残留其它服务，客户端/探活据此确认「是本网关」。
+     * `/healthz` 的 `service` 字段是弱校验；这个头对所有响应都生效。 */
+    reply.header('x-service', settings.appName);
+
     const origin = request.headers['origin'];
     if (typeof origin === 'string' && origin) {
       reply.header('access-control-allow-origin', origin);
@@ -109,6 +123,7 @@ export async function createApp(): Promise<FastifyInstance> {
     `${prefix}/health`,
     `${prefix}/status`,
     '/health',
+    '/healthz',
     '/status',
     '/',
   ]);
@@ -154,6 +169,44 @@ export async function createApp(): Promise<FastifyInstance> {
     version: settings.appVersion,
     docs: `${prefix}/models`,
   }));
+
+  /**
+   * **廉价**健康检查：只读内存/凭证目录，**不触发任何浏览器页面操作**。
+   *
+   * 为什么另开一个而不是复用 `${prefix}/health`：后者会逐个平台调
+   * `checkLoginStatus()`（ChatGLM 是整页 DOM 探测）。负载均衡/容器探活
+   * 每 30 秒打一次，等于持续触发整页导航 —— 会把正在进行的对话拖慢。
+   *
+   * 语义：有账号且至少一个可用 → 200；否则 503（没有账号也是"不健康"，
+   * 因为请求必然失败）。响应带 `service` 字段做身份弱校验。
+   */
+  app.get('/healthz', async (_request, reply) => {
+    let total = 0;
+    let available = 0;
+
+    for (const platform of PLATFORM_IDS) {
+      let accounts: string[] = [];
+      try {
+        accounts = listAccounts(platform);
+      } catch {
+        accounts = []; // 凭证目录不存在 / 无权限：按没有账号处理
+      }
+      total += accounts.length;
+      for (const accountId of accounts) {
+        if (isAccountAvailable(platform, accountId)) available += 1;
+      }
+    }
+
+    const healthy = total > 0 && available > 0;
+    void reply.code(healthy ? 200 : 503);
+    return {
+      healthy: available,
+      total,
+      cooling: Math.max(0, total - available),
+      service: settings.appName,
+      version: settings.appVersion,
+    };
+  });
 
   /* ===== 404 ===== */
   app.setNotFoundHandler((request, reply) => {
@@ -242,6 +295,27 @@ export async function startServer(): Promise<number> {
   // ===== 启动任务 =====
   resetApiLog();
   logger.info('API 请求日志已重置');
+
+  /* 恢复上次运行留下的冷却/熔断状态。必须在接受请求之前做：
+   * 否则重启后的头几个请求会立刻打到刚被限流的账号上。 */
+  loadAccountState();
+  accountStateFlush = startAccountStateFlush();
+
+  /* 请求归档清理：启动清一次 + 每天一次（保留天数 / 容量上限）。 */
+  try {
+    cleanupRequestArchive();
+  } catch (error) {
+    logger.warn(`请求归档清理失败: ${errorMessage(error)}`);
+  }
+  archiveCleanupTimer = setInterval(() => {
+    try {
+      cleanupRequestArchive();
+    } catch (error) {
+      logger.debug(`请求归档周期清理失败: ${errorMessage(error)}`);
+    }
+  }, 24 * 60 * 60 * 1000);
+  archiveCleanupTimer.unref?.();
+
   await runStartupTasks();
   periodicCleanup = startPeriodicHistoryCleanup();
 
@@ -324,6 +398,13 @@ export async function startServer(): Promise<number> {
       logger.warn(`关闭 HTTP 服务失败: ${errorMessage(error)}`);
     }
     periodicCleanup?.stop();
+    // 落盘最后一份账号状态（只在有变更时写）
+    accountStateFlush?.stop();
+    accountStateFlush = null;
+    if (archiveCleanupTimer) {
+      clearInterval(archiveCleanupTimer);
+      archiveCleanupTimer = null;
+    }
     stopSessionRefreshLoop();
     await waitForBackgroundTasks();
     try {

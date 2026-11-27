@@ -24,16 +24,17 @@
 import { type Page } from 'playwright';
 
 import { logger } from '../log/logger.js';
+import { settings } from '../config.js';
 import {
-  accountCooldownRemaining,
   getBrowser,
   getChannelPage,
   loadCookies,
-  markAccountCooldown,
+  markAccountFailureSoft,
   navigateTo,
   peekPage,
 } from '../browser/manager.js';
 import { loadAuth, updateAuthBearer } from '../browser/credentials.js';
+import { pageBelongsToPlatform } from '../browser/platforms.js';
 import {
   classifyLoginState,
   initTokenJs,
@@ -128,6 +129,36 @@ export function isExpiryStillValid(recordedBearer: string | null, currentBearer:
   return recordedBearer === currentBearer;
 }
 
+/**
+ * 「已判定失效」标记的**最长存活时间**。
+ *
+ * ⚠️ 为什么必须有上限（2026-11-21 实测事故）：
+ * 这个标记原本只绑 bearer、永不过期。一旦**误判**一次（例如共享页面当时被
+ * 另一个平台导航走，页面上当然没有 deepseek 的 token），账号就会被永久判死：
+ * `ensurePage()` 直接抛错、连重新探测的机会都没有，直到用户重新登录。
+ *
+ * 10 分钟：真失效时最多每 10 分钟多一次页面探测（只在有人调用该平台时发生），
+ * 换来「误判能自愈」。
+ */
+export const DEEPSEEK_EXPIRED_MARKER_TTL_MS = 10 * 60_000;
+
+/**
+ * 「已标记失效」是否仍然生效（纯函数，便于单测）。
+ *
+ * 三个条件同时满足才算「仍然失效」：凭证没变、有标记时间、未超过 TTL。
+ */
+export function isExpiredMarkerActive(
+  recordedBearer: string | null,
+  currentBearer: string,
+  markedAt: number,
+  now: number,
+  ttlMs: number = DEEPSEEK_EXPIRED_MARKER_TTL_MS,
+): boolean {
+  if (!isExpiryStillValid(recordedBearer, currentBearer)) return false;
+  if (!Number.isFinite(markedAt) || markedAt <= 0) return false;
+  return now - markedAt < ttlMs;
+}
+
 /** 供测试与外部复用：这两个判据已移到 browser 层的 `deepseek-session.ts`。 */
 export { classifyLoginState, initTokenJs } from '../browser/deepseek-session.js';
 
@@ -180,6 +211,9 @@ export class DeepSeekBrowserProvider extends BaseProvider {
    * 日志里看起来像「一直在重试」。记住之后**直接快速失败**，等你重登（bearer 变了）自动解除。
    */
   private expiredForBearer: string | null = null;
+
+  /** 标记「失效」的时刻（ms；配合 TTL 让误判能自愈）。 */
+  private expiredAt = 0;
 
   /** 上次把新 token 写回凭证的时间（节流用）。 */
   private lastTokenSync = 0;
@@ -292,24 +326,41 @@ export class DeepSeekBrowserProvider extends BaseProvider {
      * 会话失效时页面停在 `/sign_in`，重跑整套流程只是白花时间（2026-10-17 用户反馈）。 */
     if (this.isKnownExpired()) throw this.sessionExpiredError();
 
-    if (this.page && !this.page.isClosed()) return this.page;
+    /* ⚠️ 共享页面可能被**另一个平台**导航走（chatglm / chatgpt 各自都会 navigateTo）。
+     * 只看 `isClosed()` 就复用，会让 deepseek 在别人的页面上探测：
+     * 没有 `userToken` → 判成 expired → 写死「已知失效」→ 之后永久快速失败。
+     * 2026-11-21 实测：切到 chatgpt 再切回 deepseek，直接报「没有任何可用账号」。 */
+    const foreignPage =
+      this.page !== null &&
+      !this.page.isClosed() &&
+      !pageBelongsToPlatform(PLATFORM, this.page.url());
+    if (foreignPage) {
+      logger.warn(
+        `[deepseek] 共享页面当前在 ${this.page?.url() ?? '(未知)'}（不属于 deepseek）→ 重新导航回本平台`,
+      );
+    }
 
-    if (this.channelKey) {
-      const channelPage = await getChannelPage(this.channelKey, PLATFORM, this.accountId);
-      if (!channelPage) throw new Error('deepseek 辅助通道页面不可用');
-      this.page = channelPage;
-    } else {
-      const shared = await getBrowser();
-      if (!shared.page) throw new Error('deepseek 浏览器页面不可用');
-      this.page = peekPage();
-      if (!this.page) throw new Error('deepseek 浏览器页面不可用');
+    if (this.page && !this.page.isClosed() && !foreignPage) return this.page;
+
+    if (!this.page || this.page.isClosed()) {
+      if (this.channelKey) {
+        const channelPage = await getChannelPage(this.channelKey, PLATFORM, this.accountId);
+        if (!channelPage) throw new Error('deepseek 辅助通道页面不可用');
+        this.page = channelPage;
+      } else {
+        const shared = await getBrowser();
+        if (!shared.page) throw new Error('deepseek 浏览器页面不可用');
+        this.page = peekPage();
+        if (!this.page) throw new Error('deepseek 浏览器页面不可用');
+      }
     }
 
     const page = this.page;
 
     /* ⚠️ 登录态的两半：Cookie（context 级）+ token（**启动前**注入的 localStorage）——
      * 缺任何一个页面都是访客。两件事都做完**只重载一次**（每次多花 2s）。 */
-    let needReload = false;
+    // 页面是被别的平台导航走的 → 必须重新导航（cookie/token 都在 context 里，无需重装）。
+    let needReload = foreignPage;
     if (this.cookiesLoadedFor !== this.accountId) {
       const ok = await loadCookies(PLATFORM, this.accountId).catch(() => false);
       if (ok) this.cookiesLoadedFor = this.accountId;
@@ -440,26 +491,47 @@ export class DeepSeekBrowserProvider extends BaseProvider {
     return String(loadAuth(PLATFORM, { accountId: this.accountId })?.bearer ?? '');
   }
 
-  /** 是否已知失效（凭证没变就继续快速失败；变了说明用户重登过 → 自动解除）。 */
+  /**
+   * 是否已知失效。
+   *
+   * 解除条件有三个：凭证变了（重新登录）、从未标记、或**标记超过 TTL**
+   * （防止一次误判把账号永久判死 —— 2026-11-21 事故）。
+   */
   private isKnownExpired(): boolean {
-    if (!isExpiryStillValid(this.expiredForBearer, this.credentialBearer())) {
+    const current = this.credentialBearer();
+
+    if (!isExpiryStillValid(this.expiredForBearer, current)) {
       if (this.expiredForBearer) {
         logger.info('[deepseek] 凭证已更新（可能是重新登录）→ 解除「登录态失效」标记，重新尝试');
       }
       this.expiredForBearer = null;
+      this.expiredAt = 0;
       return false;
     }
+
+    if (!isExpiredMarkerActive(this.expiredForBearer, current, this.expiredAt, Date.now())) {
+      logger.info(
+        `[deepseek] 「登录态失效」标记已超过 ${Math.round(DEEPSEEK_EXPIRED_MARKER_TTL_MS / 60_000)} 分钟` +
+          ' → 重新探测一次（避免误判永久锁死账号）',
+      );
+      this.expiredForBearer = null;
+      this.expiredAt = 0;
+      return false;
+    }
+
     return true;
   }
 
-  /** 标记为失效（绑定当时的 bearer）。 */
+  /** 标记为失效（绑定当时的 bearer + 时刻）。 */
   private markExpired(): void {
     this.expiredForBearer = this.credentialBearer() || 'unknown';
+    this.expiredAt = Date.now();
   }
 
   /** 探测到 ok 时清除标记。 */
   private clearExpired(): void {
     this.expiredForBearer = null;
+    this.expiredAt = 0;
   }
 
   /** 登录态失效时的统一错误（503 + 可操作提示，交给路由层原样回给客户端）。 */
@@ -628,10 +700,16 @@ export class DeepSeekBrowserProvider extends BaseProvider {
     const hit = BUSY_MARKERS.find((m) => text.includes(m));
     if (!hit) return;
 
-    markAccountCooldown(PLATFORM, this.accountId, 120);
+    // 与 chatglm 同口径：软冷却 + 指数退避（冷却中再次命中不延长）。
+    const cooldown = markAccountFailureSoft(PLATFORM, this.accountId, {
+      baseSeconds: settings.accountCooldownSeconds,
+      maxSeconds: settings.accountCooldownMaxSeconds,
+      reason: `rate limit: ${hit}`,
+    });
     logger.warn(
       `[deepseek] 命中限流提示「${hit}」（已等待 ${((Date.now() - started) / 1000).toFixed(0)}s），` +
-        `账号 ${this.accountId} 冷却 ${accountCooldownRemaining(PLATFORM, this.accountId).toFixed(0)}s`,
+        `账号 ${this.accountId} 冷却至 ${new Date(cooldown.until).toISOString()}` +
+        `${cooldown.started ? '' : '（已在冷却中，不延长）'}`,
     );
     throw new Error(`deepseek 限流：${hit}`);
   }

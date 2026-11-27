@@ -53,8 +53,17 @@ export function buildToolCall(
     };
   }
 
-  // === 2. 工具名别名 → 标准名 ===
-  let toolName = TOOL_NAME_ALIASES[name] ?? name;
+  /* === 2. 工具名别名 → 标准名 ===
+   * ⚠️ 只有客户端**真的**有对应工具时才改名：
+   * `write_file` 在「客户端只提供记忆/读文件工具」时保持原名，而不是变成 `Write`。
+   * 否则日志与动作恢复轮里会出现一个客户端从未见过的名字（`Write`），
+   * 模型反而更难纠正（2026-11-21 `memory_write` 事故的连带问题）。 */
+  let toolName = name;
+  const aliased = TOOL_NAME_ALIASES[name];
+  if (aliased) {
+    const kind = aliased === 'Write' ? 'write' : aliased === 'SearchReplace' ? 'edit' : 'read';
+    if (maps.name[kind] || maps.param[aliased]) toolName = aliased;
+  }
 
   // === 3. 标准名 → 客户端真实工具名 ===
   if (toolName === 'Write' && maps.name['write']) toolName = maps.name['write'];

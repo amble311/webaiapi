@@ -11,9 +11,13 @@
  * - FastAPI 的 `Depends(security)` → 显式调用 {@link verifyApiKey}（由路由自行调用或
  *   交给 `onRequest` 钩子）。
  * - Python 的 `import hmac` 从未被使用（`key in self.keys` 是普通集合查找）。
- *   TS 侧同样用 Set，但**保留一个说明**：这不是恒定时间比较，若将来把 API Key
- *   当成真正的密钥用，应改为 `timingSafeEqual`。
+ *   TS 侧改为**常量时间比较**（2026-11-20）：先 SHA-256 定长化再 `timingSafeEqual`。
+ *   直接比较字符串会在第一个不同字节处返回，攻击者可以按耗时逐字节猜密钥；
+ *   先摘要可以把「长度不同」也吸收掉（`timingSafeEqual` 要求两个 Buffer 等长）。
+ *   多个密钥时**全部比完再返回**，不提前跳出（提前跳出同样泄露「命中了第几个」）。
  */
+import { createHash, timingSafeEqual } from 'node:crypto';
+
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
 import { logger } from '../../log/logger.js';
@@ -29,6 +33,16 @@ export function extractApiKey(request: FastifyRequest): string | null {
   const xApiKey = request.headers['x-api-key'];
   if (typeof xApiKey === 'string' && xApiKey) return xApiKey;
   return null;
+}
+
+/**
+ * 把任意长度的字符串摘要成定长 32 字节（供 `timingSafeEqual` 使用）。
+ *
+ * 为什么先摘要：`timingSafeEqual` 要求两个 Buffer 等长，长度不同会**直接抛错**；
+ * 先 SHA-256 可以同时吸收「长度不同」与「前缀匹配长度」两条侧信道。
+ */
+function digest(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest();
 }
 
 /** API Key 管理器。 */
@@ -51,11 +65,20 @@ export class ApiKeyManager {
    *    —— 实测 xzh 就是这么死的。**「禁用」必须真的禁用。**
    * 2. 配了密钥但没传 → 按 `required` 决定（不强制则放行）。
    * 3. 配了密钥且传了 → 必须在集合里（真认证，传错一定 401）。
+   *
+   * 比较方式是**常量时间**的：见文件头说明。
    */
   isValid(key: string | null | undefined): boolean {
     if (this.keys.size === 0 && !this.required) return true;
     if (!key) return !this.required;
-    return this.keys.has(key);
+
+    const probe = digest(key);
+    let matched = false;
+    for (const known of this.keys) {
+      // ⚠️ 不能提前 return：那样会按「命中了第几个」泄露耗时差异。
+      if (timingSafeEqual(probe, digest(known))) matched = true;
+    }
+    return matched;
   }
 
   /** 添加密钥。 */

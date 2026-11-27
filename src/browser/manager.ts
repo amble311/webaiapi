@@ -32,6 +32,16 @@ import type { Browser, BrowserContext, Page } from 'playwright';
 import { settings } from '../config.js';
 import { logger } from '../log/logger.js';
 import { iife } from './js-eval.js';
+import {
+  emptyBreaker,
+  isBreakerOpen,
+  noteBreakerFailure,
+  remainingSeconds,
+  shouldStartSoftCooldown,
+  softCooldownMs,
+  type BreakerState,
+  type CoolKind,
+} from './cooldown-policy.js';
 import { Mutex } from '../utils/mutex.js';
 import {
   type CapturedCookie,
@@ -63,10 +73,46 @@ const channelContexts = new Map<string, BrowserContext>();
 
 /** `{platform}:{accountId}` → 角色（main / aux）。 */
 const accountRole = new Map<string, string>();
-/** `{platform}:{accountId}` → 冷却截止时间戳（ms）。 */
-const accountCooldown = new Map<string, number>();
+
+/** 一个账号的冷却状态。 */
+interface CooldownState {
+  /** 截止时间戳（ms）。 */
+  until: number;
+  kind: CoolKind;
+  reason: string;
+  /** 连续软冷却次数（决定指数退避；成功或硬冷却时清零）。 */
+  streak: number;
+}
+
+/** `{platform}:{accountId}` → 冷却状态。 */
+const accountCooldown = new Map<string, CooldownState>();
+
+/** `{platform}:{accountId}` → 熔断器状态（与软冷却正交，成功才清零）。 */
+const accountBreaker = new Map<string, BreakerState>();
+
 /** `{platform}:{accountId}` → 正在该账号上干活的重入计数。 */
 const accountBusy = new Map<string, number>();
+
+/**
+ * `{platform}:{accountId}` → 最近一次**被服务使用**的时刻（ms）。
+ *
+ * 用途：会话保鲜（`session-refresh`）要跳过「刚用过」的账号 —— 同一个账号
+ * 同时开两个浏览器（服务页 + 保鲜页）是真实风险：平台的会话可能被顶掉或
+ * 轮换，表现为「刚还能用，测一次就失效」（2026-11-21 事故）。
+ */
+const accountLastUsedAt = new Map<string, number>();
+
+/**
+ * 账号状态是否**有未落盘**的变更。
+ *
+ * 冷却/熔断是运维事实，重启丢光会让服务一启动就拿刚被限流的号去撞墙；
+ * 由 `browser/account-state.ts` 按这个标记做周期落盘（manager 不做 IO）。
+ */
+let stateDirty = false;
+
+function markDirty(): void {
+  stateDirty = true;
+}
 
 /** 账号在共享状态里的键（约定 `{platform}:{accountId}`）。 */
 export function accountKey(platform: string, accountId: string): string {
@@ -82,6 +128,35 @@ export function accountKey(platform: string, accountId: string): string {
 export function enterAccount(platform: string, accountId: string): void {
   const key = accountKey(platform, accountId);
   accountBusy.set(key, (accountBusy.get(key) ?? 0) + 1);
+  accountLastUsedAt.set(key, Date.now());
+}
+
+/**
+ * 记录「这个账号刚被服务用过」。
+ *
+ * 与 {@link enterAccount} 的区别：deepseek / chatgpt 的 `chatStream` 自己不调
+ * `enterAccount`，所以**路由层选中候选时**要显式调一次，才能覆盖所有 Provider。
+ */
+export function noteAccountUsed(platform: string, accountId: string): void {
+  if (!platform || !accountId) return;
+  accountLastUsedAt.set(accountKey(platform, accountId), Date.now());
+}
+
+/**
+ * 该账号是否在最近 `withinSeconds` 秒内被服务用过。
+ *
+ * 会话保鲜据此跳过「热账号」：同一账号同时开两个浏览器，平台侧可能顶掉会话。
+ * 从未用过 → 返回 false（可以保鲜）。
+ */
+export function wasAccountUsedRecently(
+  platform: string,
+  accountId: string,
+  withinSeconds: number,
+  now: () => number = Date.now,
+): boolean {
+  const at = accountLastUsedAt.get(accountKey(platform, accountId));
+  if (at === undefined) return false;
+  return now() - at < Math.max(0, withinSeconds) * 1000;
 }
 
 /** 解除「正在这个账号上干活」的标记（与 {@link enterAccount} 配对）。 */
@@ -135,16 +210,153 @@ export function clearAccountRole(platform: string, accountId: string, role?: str
   if (role === undefined || accountRole.get(key) === role) accountRole.delete(key);
 }
 
-/** 把账号标记为冷却中（例如被平台限流），返回冷却截止时间戳。 */
+/**
+ * 把账号标记为**固定时长**冷却（硬冷却语义），返回冷却截止时间戳。
+ *
+ * 保留这个入口给「额度耗尽 / 登录失效 —— 等固定恢复时刻」以及既有调用方；
+ * 平台限流请用 {@link markAccountFailureSoft}（带指数退避、冷却中不叠加）。
+ */
 export function markAccountCooldown(
   platform: string,
   accountId: string,
   seconds: number,
   now: () => number = Date.now,
 ): number {
-  const until = now() + Math.max(0, seconds) * 1000;
-  if (platform && accountId) accountCooldown.set(accountKey(platform, accountId), until);
+  const at = now();
+  const until = at + Math.max(0, seconds) * 1000;
+  if (platform && accountId) {
+    accountCooldown.set(accountKey(platform, accountId), {
+      until,
+      kind: 'hard',
+      reason: 'cooldown',
+      streak: 0,
+    });
+    markDirty();
+  }
   return until;
+}
+
+/** 软冷却参数（秒）。null/undefined 的字段回落到配置默认值。 */
+export interface SoftCooldownOptions {
+  baseSeconds?: number;
+  maxSeconds?: number;
+  reason?: string;
+  now?: () => number;
+}
+
+/**
+ * 记录一次**软失败**（限流 / 临时不可用）→ 指数退避冷却。
+ *
+ * ⚠️ 若账号**已经在软冷却中**，本次调用不会延长截止时间、也不会推进 streak
+ * （这正是「越重试越冷、整池被封顶」的反面）。调用方可以据此判断
+ * 「这次失败是不是我们已经知道的那一次」。
+ *
+ * @returns 生效的截止时间、累计连续次数、以及本次是否真的新开了一次冷却
+ */
+export function markAccountFailureSoft(
+  platform: string,
+  accountId: string,
+  options: SoftCooldownOptions = {},
+): { until: number; streak: number; started: boolean } {
+  if (!platform || !accountId) {
+    return { until: 0, streak: 0, started: false };
+  }
+  const now = (options.now ?? Date.now)();
+  const key = accountKey(platform, accountId);
+  const prev = accountCooldown.get(key);
+
+  if (!shouldStartSoftCooldown(prev, now)) {
+    return { until: prev?.until ?? 0, streak: prev?.streak ?? 0, started: false };
+  }
+
+  const baseSeconds = options.baseSeconds ?? settings.accountCooldownSeconds;
+  const maxSeconds = options.maxSeconds ?? settings.accountCooldownMaxSeconds;
+  // 硬冷却之后重新开始计数：streak 只统计**连续**的软冷却。
+  const streak = (prev?.kind === 'soft' ? prev.streak : 0) + 1;
+  const durationMs = softCooldownMs(
+    { baseMs: baseSeconds * 1000, maxMs: maxSeconds * 1000 },
+    streak,
+  );
+
+  const until = now + durationMs;
+  accountCooldown.set(key, {
+    until,
+    kind: 'soft',
+    reason: options.reason ?? 'rate limit',
+    streak,
+  });
+  markDirty();
+  return { until, streak, started: true };
+}
+
+/** 保持一段时间不冷却（例如「等额度恢复」）。 */
+export function markAccountFailureHard(
+  platform: string,
+  accountId: string,
+  options: { seconds: number; reason?: string; now?: () => number },
+): number {
+  if (!platform || !accountId) return 0;
+  const now = (options.now ?? Date.now)();
+  const until = now + Math.max(0, options.seconds) * 1000;
+  accountCooldown.set(accountKey(platform, accountId), {
+    until,
+    kind: 'hard',
+    reason: options.reason ?? 'hard cooldown',
+    streak: 0,
+  });
+  markDirty();
+  return until;
+}
+
+/**
+ * 账号**成功**了一次：清掉软冷却、连续计数与熔断器。
+ *
+ * 硬冷却（额度耗尽 / 登录失效）不在这里恢复 —— 它们的恢复证据是「额度恢复 /
+ * 重新登录」，不是「恰好成功了一次」。但真成功了说明事实已恢复，一并清掉更安全。
+ */
+export function markAccountSuccess(platform: string, accountId: string): void {
+  if (!platform || !accountId) return;
+  const key = accountKey(platform, accountId);
+  const hadCooldown = accountCooldown.delete(key);
+  const hadBreaker = accountBreaker.delete(key);
+  if (hadCooldown || hadBreaker) markDirty();
+}
+
+/** 熔断器参数（秒）。 */
+export interface BreakerOptions {
+  threshold?: number;
+  baseSeconds?: number;
+  maxSeconds?: number;
+  now?: () => number;
+}
+
+/**
+ * 喂一次「非预期失败」给熔断器。
+ *
+ * 与软冷却**分开计数**：软限流有权威恢复时刻，混进熔断会让用户正常重试越堆越厚。
+ * 这里只接「不知道原因的失败」（传输层 / 页面异常 / 空回复）。
+ *
+ * @returns 本次是否触发熔断，以及熔断截止时间
+ */
+export function noteAccountBreakerFailure(
+  platform: string,
+  accountId: string,
+  options: BreakerOptions = {},
+): { tripped: boolean; until: number } {
+  if (!platform || !accountId) return { tripped: false, until: 0 };
+  const now = (options.now ?? Date.now)();
+  const key = accountKey(platform, accountId);
+  const prev = accountBreaker.get(key) ?? emptyBreaker();
+
+  const { state, tripped } = noteBreakerFailure(prev, now, {
+    threshold: options.threshold ?? settings.accountBreakerThreshold,
+    baseMs: (options.baseSeconds ?? settings.accountBreakerSeconds) * 1000,
+    maxMs: (options.baseSeconds ?? settings.accountBreakerSeconds) * 1000 * 6,
+  });
+
+  accountBreaker.set(key, state);
+  markDirty();
+  return { tripped, until: state.until };
 }
 
 /** 账号剩余冷却秒数（0 表示不在冷却中）。 */
@@ -153,8 +365,9 @@ export function accountCooldownRemaining(
   accountId: string,
   now: () => number = Date.now,
 ): number {
-  const until = accountCooldown.get(accountKey(platform, accountId)) ?? 0;
-  return Math.max(0, (until - now()) / 1000);
+  const state = accountCooldown.get(accountKey(platform, accountId));
+  if (!state) return 0;
+  return remainingSeconds(state.until, now());
 }
 
 /** 该账号是否在冷却中。 */
@@ -166,11 +379,152 @@ export function isAccountCooling(
   return accountCooldownRemaining(platform, accountId, now) > 0;
 }
 
+/** 冷却详情（`/v1/status` 与日志用）。不在冷却时 `remainingSeconds` 为 0。 */
+export function accountCooldownInfo(
+  platform: string,
+  accountId: string,
+  now: () => number = Date.now,
+): { remainingSeconds: number; kind: CoolKind; reason: string; streak: number } {
+  const state = accountCooldown.get(accountKey(platform, accountId));
+  if (!state) return { remainingSeconds: 0, kind: 'soft', reason: '', streak: 0 };
+  return {
+    remainingSeconds: remainingSeconds(state.until, now()),
+    kind: state.kind,
+    reason: state.reason,
+    streak: state.streak,
+  };
+}
+
+/** 熔断是否生效。 */
+export function isAccountBreakerOpen(
+  platform: string,
+  accountId: string,
+  now: () => number = Date.now,
+): boolean {
+  return isBreakerOpen(accountBreaker.get(accountKey(platform, accountId)), now());
+}
+
+/**
+ * 账号此刻是否**可以接活**：不在冷却、不在熔断。
+ *
+ * ⚠️ 这是选号侧的唯一判定入口 —— 兜底路径也必须用它，否则「保底」会在最后
+ * 一道失效（真实事故：冷却兜底把刚触底/刚熔断的号又捞回来）。
+ */
+export function isAccountAvailable(
+  platform: string,
+  accountId: string,
+  now: () => number = Date.now,
+): boolean {
+  const at = now();
+  if (accountCooldownRemaining(platform, accountId, () => at) > 0) return false;
+  return !isAccountBreakerOpen(platform, accountId, () => at);
+}
+
+/** 该账号当前的**在途**请求数（浏览器版每账号其实是串行的，1 已到顶）。 */
+export function accountInFlight(platform: string, accountId: string): number {
+  return accountBusy.get(accountKey(platform, accountId)) ?? 0;
+}
+
+/** 落盘用的一条账号状态。 */
+export interface AccountStateEntry {
+  key: string;
+  until: number;
+  kind: CoolKind;
+  reason: string;
+  streak: number;
+  breakerFails: number;
+  breakerTrips: number;
+  breakerUntil: number;
+}
+
+/** 导出**仍需保留**的账号状态（过期的冷却/熔断不落盘，避免文件越积越大）。 */
+export function getAccountStateSnapshot(now: () => number = Date.now): AccountStateEntry[] {
+  const at = now();
+  const keys = new Set<string>([...accountCooldown.keys(), ...accountBreaker.keys()]);
+  const out: AccountStateEntry[] = [];
+
+  for (const key of keys) {
+    const cooldown = accountCooldown.get(key);
+    const breaker = accountBreaker.get(key);
+    const cooling = cooldown !== undefined && cooldown.until > at;
+    const tripped = breaker !== undefined && breaker.until > at;
+    const pending = (breaker?.fails ?? 0) > 0;
+
+    if (!cooling && !tripped && !pending) continue;
+
+    out.push({
+      key,
+      until: cooling && cooldown ? cooldown.until : 0,
+      kind: cooldown?.kind ?? 'soft',
+      reason: cooldown?.reason ?? '',
+      streak: cooldown?.streak ?? 0,
+      breakerFails: breaker?.fails ?? 0,
+      breakerTrips: breaker?.trips ?? 0,
+      breakerUntil: tripped && breaker ? breaker.until : 0,
+    });
+  }
+
+  return out;
+}
+
+/**
+ * 从落盘数据恢复账号状态。
+ *
+ * 过期的截止时间一律丢弃（重启期间已经恢复的账号不该继续被关着）。
+ *
+ * @returns 实际恢复的条目数
+ */
+export function restoreAccountState(
+  entries: ReadonlyArray<AccountStateEntry>,
+  now: () => number = Date.now,
+): number {
+  const at = now();
+  let restored = 0;
+
+  for (const entry of entries) {
+    if (!entry || typeof entry.key !== 'string' || !entry.key) continue;
+
+    if (entry.until > at) {
+      accountCooldown.set(entry.key, {
+        until: entry.until,
+        kind: entry.kind === 'hard' ? 'hard' : 'soft',
+        reason: typeof entry.reason === 'string' ? entry.reason : '',
+        streak: Number.isFinite(entry.streak) ? entry.streak : 0,
+      });
+      restored += 1;
+    }
+
+    if (entry.breakerUntil > at || entry.breakerFails > 0) {
+      accountBreaker.set(entry.key, {
+        fails: Number.isFinite(entry.breakerFails) ? entry.breakerFails : 0,
+        trips: Number.isFinite(entry.breakerTrips) ? entry.breakerTrips : 0,
+        until: entry.breakerUntil > at ? entry.breakerUntil : 0,
+      });
+    }
+  }
+
+  if (restored > 0) markDirty();
+  return restored;
+}
+
+/** 是否还有未落盘的变更（`account-state.ts` 周期性检查）。 */
+export function isAccountStateDirty(): boolean {
+  return stateDirty;
+}
+
+/** 落盘成功后调用。 */
+export function clearAccountStateDirty(): void {
+  stateDirty = false;
+}
+
 /** 仅供测试：清空全部账号状态。 */
 export function resetAccountState(): void {
   accountRole.clear();
   accountCooldown.clear();
+  accountBreaker.clear();
   accountBusy.clear();
+  accountLastUsedAt.clear();
+  stateDirty = false;
 }
 
 /* ------------------------------------------------------------------ */

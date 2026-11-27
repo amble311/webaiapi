@@ -116,7 +116,26 @@ export class AuthenticationError extends AIAPIServiceError {
 export class PlatformUnavailableError extends AIAPIServiceError {
   readonly platform: string;
 
-  constructor(platform: string, message = '') {
+  /**
+   * 是否值得换账号 / 换平台重试。
+   *
+   * `false` 表示「确定性失败」（内容审核 / 请求超长 / 页面结构变化）——
+   * 换谁都是同一个结果，继续轮转只会放大无效请求，并让客户端把
+   * 「请求有问题」误读成「账号不可用，稍后再试」。
+   */
+  readonly rotatable: boolean;
+
+  /** 失败分类（来自 `providers/failure.ts`，仅用于日志/诊断）。 */
+  readonly failureKind?: string;
+
+  /** 建议客户端等待的秒数（来自上游提示 / 冷却窗口），无则不设。 */
+  readonly retryAfterSeconds?: number;
+
+  constructor(
+    platform: string,
+    message = '',
+    options: { rotatable?: boolean; failureKind?: string; retryAfterSeconds?: number } = {},
+  ) {
     super(
       message
         ? `平台 '${platform}' 不可用: ${message}`
@@ -124,10 +143,51 @@ export class PlatformUnavailableError extends AIAPIServiceError {
       { code: 'platform_unavailable', statusCode: 503 },
     );
     this.platform = platform;
+    this.rotatable = options.rotatable ?? true;
+    this.failureKind = options.failureKind;
+    this.retryAfterSeconds = options.retryAfterSeconds;
   }
 }
 
 /** 把任意抛出物转成错误消息（`catch (e)` 的 `e` 类型不确定）。 */
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** OpenAI 兼容的错误体 + HTTP 状态 + 建议重试间隔。 */
+export interface OpenAiErrorInfo {
+  statusCode: number;
+  message: string;
+  type: string;
+  code: string | null;
+  retryAfterSeconds?: number;
+}
+
+/**
+ * 异常 → 客户端可见的错误信息。
+ *
+ * 为什么集中在这里：流式分支（HTTP 头已发出，只能写 `data: {"error":…}`）
+ * 与非流式分支（还能改状态码）必须给出**同一份** message/code，
+ * 否则同一个故障在两种请求模式下看起来像两回事。
+ */
+export function openAiErrorOf(error: unknown): OpenAiErrorInfo {
+  if (error instanceof AIAPIServiceError) {
+    const retryAfterSeconds =
+      error instanceof PlatformUnavailableError ? error.retryAfterSeconds : undefined;
+    const info: OpenAiErrorInfo = {
+      statusCode: error.statusCode,
+      message: error.message,
+      type: error.statusCode >= 500 ? 'server_error' : 'invalid_request_error',
+      code: error.code,
+    };
+    if (retryAfterSeconds !== undefined) info.retryAfterSeconds = retryAfterSeconds;
+    return info;
+  }
+
+  return {
+    statusCode: 500,
+    message: errorMessage(error) || '内部服务器错误',
+    type: 'server_error',
+    code: 'internal_error',
+  };
 }

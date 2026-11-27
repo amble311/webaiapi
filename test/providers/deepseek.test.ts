@@ -9,8 +9,11 @@ import { describe, expect, it } from 'vitest';
 
 import { SSE_CAPTURE_JS } from '../../src/browser/sse-capture.js';
 import { PLATFORMS_WITH_PROVIDER } from '../../src/browser/platforms.js';
+import { probeSessionJs } from '../../src/browser/deepseek-session.js';
 import {
   classifyLoginState,
+  DEEPSEEK_EXPIRED_MARKER_TTL_MS,
+  isExpiredMarkerActive,
   isExpiryStillValid,
   initTokenJs,
   guardDeepseekPrompt,
@@ -160,5 +163,48 @@ describe('initTokenJs 的 force 语义', () => {
   it('默认（force=false）仍保留守卫（同一账号的普通重载不覆盖应用刷新的新 token）', () => {
     const js = initTokenJs('TOKEN_A');
     expect(js).toContain('if (!false && cur.length > 2) return;');
+  });
+});
+
+/**
+ * ⭐ 「已判定失效」标记必须有 TTL（2026-11-21 事故）。
+ *
+ * 标记原本只绑 bearer、永不过期：一次**误判**（共享页面被别的平台导航走，
+ * 页面上当然没有 deepseek 的 token）就会让账号永久判死 —— `ensurePage()`
+ * 直接抛错，连重新探测的机会都没有。
+ */
+describe('probeSessionJs：只有 401/403 才算失效', () => {
+  it('⭐ 429 / 5xx 归 unknown（一次限流不能把账号标死）', () => {
+    const js = probeSessionJs();
+    expect(js).toContain('r.status === 401');
+    expect(js).toContain('r.status === 403');
+    // 非鉴权失败 → code:null → classifyLoginState → unknown
+    expect(js).toContain('authFailed ? -1 : null');
+  });
+});
+
+describe('isExpiredMarkerActive：误判要能自愈', () => {
+  const now = 1_000_000_000_000;
+
+  it('凭证没变且未超时 → 仍然失效（快速失败）', () => {
+    expect(isExpiredMarkerActive('B1', 'B1', now - 60_000, now)).toBe(true);
+  });
+
+  it('⭐ 超过 TTL → 失效标记作废，允许重新探测', () => {
+    expect(
+      isExpiredMarkerActive('B1', 'B1', now - DEEPSEEK_EXPIRED_MARKER_TTL_MS, now),
+    ).toBe(false);
+    expect(
+      isExpiredMarkerActive('B1', 'B1', now - DEEPSEEK_EXPIRED_MARKER_TTL_MS - 1, now),
+    ).toBe(false);
+  });
+
+  it('凭证变了（重新登录）→ 立刻作废', () => {
+    expect(isExpiredMarkerActive('B1', 'B2', now - 1_000, now)).toBe(false);
+  });
+
+  it('没有标记时间 / 没有 bearer → 不生效', () => {
+    expect(isExpiredMarkerActive('B1', 'B1', 0, now)).toBe(false);
+    expect(isExpiredMarkerActive(null, 'B1', now, now)).toBe(false);
   });
 });

@@ -108,6 +108,39 @@ export interface Settings {
 
   /** 凭证目录（`~/.ai-api/auth`）。保留原始 `~`，取用时过 {@link expandHome}。 */
   authDir: string;
+
+  /* ---------------- 账号治理（2026-11-20 新增） ---------------- */
+
+  /** 账号被限流后的**基础**冷却秒数（连续命中按指数退避放大）。 */
+  accountCooldownSeconds: number;
+  /** 软冷却指数退避的封顶秒数（防止把账号推到「永远不可用」）。 */
+  accountCooldownMaxSeconds: number;
+  /** 连续失败多少次触发熔断（与软冷却分开计数）。 */
+  accountBreakerThreshold: number;
+  /** 熔断基础退避秒数（每次熔断按 2 倍放大）。 */
+  accountBreakerSeconds: number;
+  /**
+   * 账号状态（冷却 / 熔断 / 失败计数）的落盘路径。
+   *
+   * 不落盘的话，重启会把这些全部清零 → 重启后第一批请求立刻再撞刚被限流的号。
+   * 留空 = 不落盘。
+   */
+  accountStateFile: string;
+
+  /* ---------------- 观测（2026-11-20 新增） ---------------- */
+
+  /**
+   * 是否把**请求元数据**归档成 JSONL（`logs/requests.jsonl`）。
+   *
+   * ⚠️ 只写元数据（时间 / 模型 / 账号 / 状态 / 耗时 / 首帧耗时 / 字符数 /
+   * 请求 ID / 来源），**绝不写提示词、响应正文或密钥** —— `logs/api_requests.log`
+   * 那份「原样记录」仍由用户显式开启的调试链路负责。
+   */
+  requestArchiveEnabled: boolean;
+  /** 元数据归档保留天数（超期文件在启动与每日清理时删除）。 */
+  requestArchiveRetentionDays: number;
+  /** 元数据归档单文件容量上限（MiB），超限轮转并保留一份。 */
+  requestArchiveMaxMb: number;
 }
 
 /** 环境变量名 → 字段名。键名与 pydantic-settings 的推导结果保持一致。 */
@@ -137,6 +170,14 @@ const ENV_KEYS: Record<string, keyof Settings> = {
   RATE_LIMIT_ENABLED: 'rateLimitEnabled',
   DEFAULT_WORKSPACE_PATHS: 'defaultWorkspacePaths',
   AUTH_DIR: 'authDir',
+  ACCOUNT_COOLDOWN_SECONDS: 'accountCooldownSeconds',
+  ACCOUNT_COOLDOWN_MAX_SECONDS: 'accountCooldownMaxSeconds',
+  ACCOUNT_BREAKER_THRESHOLD: 'accountBreakerThreshold',
+  ACCOUNT_BREAKER_SECONDS: 'accountBreakerSeconds',
+  ACCOUNT_STATE_FILE: 'accountStateFile',
+  REQUEST_ARCHIVE_ENABLED: 'requestArchiveEnabled',
+  REQUEST_ARCHIVE_RETENTION_DAYS: 'requestArchiveRetentionDays',
+  REQUEST_ARCHIVE_MAX_MB: 'requestArchiveMaxMb',
 };
 
 /**
@@ -190,6 +231,16 @@ const DEFAULTS: Settings = {
   defaultWorkspacePaths: '',
 
   authDir: '~/.ai-api/auth',
+
+  accountCooldownSeconds: 120,
+  accountCooldownMaxSeconds: 3600,
+  accountBreakerThreshold: 3,
+  accountBreakerSeconds: 600,
+  accountStateFile: '~/.ai-api/state/accounts.json',
+
+  requestArchiveEnabled: true,
+  requestArchiveRetentionDays: 7,
+  requestArchiveMaxMb: 100,
 };
 
 const TRUE_VALUES = new Set(['true', '1', 'yes', 'on']);

@@ -73,7 +73,11 @@ webaiapi start
 服务默认监听 `http://0.0.0.0:8631`，OpenAI 兼容端点在 `/v1`：
 
 ```bash
-# 健康检查
+# 健康检查（廉价，不触发页面操作；适合容器/负载均衡探活）
+curl -s http://localhost:8631/healthz
+# {"healthy":2,"total":2,"cooling":0,"service":"webaiapi","version":"x.y.z"}
+
+# 各平台登录状态（会做整页探测，较重，不适合高频轮询）
 curl -s http://localhost:8631/v1/health
 
 # 对话（非流式）
@@ -100,6 +104,7 @@ curl -N -X POST http://localhost:8631/v1/chat/completions \
 | `webaiapi model` | **可用模型 id + 配置建议**（配客户端前先看它；`--json` 输出机器可读） |
 | `webaiapi status` | 运行状态：账号、角色、辅助通道、请求池 |
 | `webaiapi accounts` | 只看账号与角色（判断「多账号有没有生效」的权威视图） |
+| `webaiapi requests` | 查询请求归档（谁在服务、多慢、成败；`--errors` / `--hours 24` / `--model` / `--json`） |
 | `webaiapi health` | 各平台登录状态 |
 | `webaiapi login [<platform>] [--account <id>]` | 登录并捕获凭证（不给参数则交互式选择平台/账号） |
 | `webaiapi logout [<platform>] [--account <id>]` | 删除某账号的凭证（不给参数则交互式选择） |
@@ -182,6 +187,12 @@ CHATGLM_MAIN_ACCOUNT=acc2 webaiapi start
 | `CHATGLM_MAIN_ACCOUNT` | 随机 | 钉死主通道账号 |
 | `BROWSER_HEADLESS` | 见实现 | `true` 时无头运行（服务器部署用） |
 | `WEBAIAPI_SKIP_BROWSER_INSTALL` | — | 设 1 跳过安装期的浏览器下载 |
+| `ACCOUNT_COOLDOWN_SECONDS` | `120` | 被限流后的基础冷却秒数（连续命中按 2 倍退避） |
+| `ACCOUNT_COOLDOWN_MAX_SECONDS` | `3600` | 软冷却退避封顶 |
+| `ACCOUNT_BREAKER_THRESHOLD` / `ACCOUNT_BREAKER_SECONDS` | `3` / `600` | 连续失败熔断阈值与基础退避 |
+| `ACCOUNT_STATE_FILE` | `~/.ai-api/state/accounts.json` | 冷却/熔断状态落盘（重启后继续跳过仍在冷却的账号） |
+| `REQUEST_ARCHIVE_ENABLED` | `true` | 是否写 `logs/requests.jsonl`（**只元数据**，不含正文） |
+| `REQUEST_ARCHIVE_RETENTION_DAYS` / `REQUEST_ARCHIVE_MAX_MB` | `7` / `100` | 归档保留天数与容量上限 |
 
 凭证、历史数据库、调试日志都在 `~/.ai-api/` 下。
 

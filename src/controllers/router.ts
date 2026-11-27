@@ -20,9 +20,12 @@
  *   只用于「两凭证是否相同」的**相等比较**，不对外暴露，因此无需逐字节对齐）。
  */
 import {
-  accountCooldownRemaining,
+  accountCooldownInfo,
+  accountInFlight,
   clearAccountRole,
   getAccountRole,
+  isAccountAvailable,
+  isAccountBreakerOpen,
   isAccountBusy,
   setAccountRole,
 } from '../browser/manager.js';
@@ -113,6 +116,18 @@ export interface AccountSummaryItem {
   cookies: number;
   roles: string[];
   cooldown_seconds: number;
+  /** 冷却类型：soft（限流退避）/ hard（额度耗尽、等恢复）。 */
+  cooldown_kind?: 'soft' | 'hard';
+  /** 冷却原因（上游原文 / 分类名），便于排障。 */
+  cooldown_reason?: string;
+  /** 连续软冷却次数（指数退避的指数）。 */
+  cooldown_streak?: number;
+  /** 熔断器是否生效。 */
+  breaker_open?: boolean;
+  /** 在途请求数（浏览器版每账号上限 1）。 */
+  in_flight?: number;
+  /** 此刻是否可接活（不在冷却、不在熔断）。 */
+  available?: boolean;
   busy: boolean;
 }
 
@@ -251,6 +266,32 @@ export class ModelRouter {
   /* 辅助通道                                                            */
   /* ================================================================== */
 
+  /**
+   * 「登录检查未通过」的准确文案。
+   *
+   * ⚠️ 不要笼统写「没有任何可用账号」：账号可能**在**，只是网页会话失效、
+   * 页面被别的平台占用、或登录探测本身失败。把「有没有账号」和「能不能用」
+   * 分开说，用户才知道该重登还是该等（2026-11-21 实测困惑）。
+   */
+  private static unavailableMessage(platform: string): string {
+    let total = 0;
+    try {
+      total = listAccounts(platform).length;
+    } catch {
+      total = 0;
+    }
+
+    if (total === 0) {
+      return `没有任何账号。请先运行 \`webaiapi login ${platform}\` 捕获凭证`;
+    }
+
+    return (
+      `登录检查未通过（有 ${total} 个账号，但当前不可用：可能是网页会话失效，` +
+      `或共享页面被其它平台占用）。请用 webaiapi accounts 查看，` +
+      `或重跑 \`webaiapi login ${platform}\` 刷新凭证`
+    );
+  }
+
   /** 取凭证的账号身份标识（用于判断「是不是同一个账号」）。 */
   private static identityOf(auth: AuthRecord | null | undefined): string {
     const info = auth?.account_info ?? {};
@@ -313,9 +354,12 @@ export class ModelRouter {
           logger.info(`[aux] 账号 ${acc} 正被主通道使用，跳过`);
           continue;
         }
-        const cooldown = accountCooldownRemaining(platform, acc);
-        if (cooldown > 0) {
-          logger.info(`[aux] 账号 ${acc} 仍在冷却中（剩余 ${cooldown.toFixed(0)}s），跳过`);
+        if (!isAccountAvailable(platform, acc)) {
+          const info = accountCooldownInfo(platform, acc);
+          logger.info(
+            `[aux] 账号 ${acc} 不可用（` +
+              `${info.remainingSeconds > 0 ? `冷却剩余 ${info.remainingSeconds.toFixed(0)}s` : '熔断中'}），跳过`,
+          );
           continue;
         }
 
@@ -423,8 +467,12 @@ export class ModelRouter {
           revoke = '账号未知';
         } else if (this.isAccountOwnedByMain(platform, acc)) {
           revoke = '该账号已被主通道接管（主通道被限流后切到了这里）';
-        } else if (accountCooldownRemaining(platform, acc) > 0) {
-          revoke = `该账号在冷却中（剩余 ${accountCooldownRemaining(platform, acc).toFixed(0)}s）`;
+        } else if (!isAccountAvailable(platform, acc)) {
+          const info = accountCooldownInfo(platform, acc);
+          revoke =
+            info.remainingSeconds > 0
+              ? `该账号在冷却中（剩余 ${info.remainingSeconds.toFixed(0)}s）`
+              : '该账号已熔断（连续失败）';
         } else if (!auth?.cookies?.length) {
           revoke = '凭证不可用（文件缺失或无 Cookie）';
         }
@@ -484,13 +532,21 @@ export class ModelRouter {
         if (acc === mainAccount) roles.push('main');
         if (auxAccount && acc === auxAccount) roles.push('aux');
 
+        const cooldown = accountCooldownInfo(platform, acc);
+
         return {
           account_id: acc,
           identity: String(info.label ?? '') || String(info.identifier ?? ''),
           cookies: auth.cookies?.length ?? 0,
           roles: roles.length > 0 ? roles : ['unused'],
           // 被平台限流过的账号会进入冷却，冷却期内主通道不再优先用它
-          cooldown_seconds: Math.round(accountCooldownRemaining(platform, acc) * 10) / 10,
+          cooldown_seconds: Math.round(cooldown.remainingSeconds * 10) / 10,
+          cooldown_kind: cooldown.kind,
+          cooldown_reason: cooldown.reason,
+          cooldown_streak: cooldown.streak,
+          breaker_open: isAccountBreakerOpen(platform, acc),
+          in_flight: accountInFlight(platform, acc),
+          available: isAccountAvailable(platform, acc),
           busy: isAccountBusy(platform, acc),
         };
       });
@@ -537,11 +593,7 @@ export class ModelRouter {
           /* ⚠️ 用户规则（2026-10-17）：「用户指定模型类型时，如果该平台没有一个连接成功的，
            * 则返回错误提醒并停止对话」—— 这里**必须报明确错误**（不再笼统说「模型不存在」），
            * 也**不做跨平台故障转移**（指定了平台就只走这个平台）。 */
-          throw new PlatformUnavailableError(
-            model,
-            `当前没有任何可用账号（连接失败）。请用 webaiapi accounts 查看，` +
-              `或重跑 webaiapi login ${model} 刷新凭证`,
-          );
+          throw new PlatformUnavailableError(model, ModelRouter.unavailableMessage(model));
         }
       } catch (error) {
         if (error instanceof ModelNotFoundError || error instanceof PlatformUnavailableError) throw error;
@@ -566,8 +618,7 @@ export class ModelRouter {
       if (!usable) {
         throw new PlatformUnavailableError(
           providerName,
-          `当前没有任何可用账号（连接失败）。请用 webaiapi accounts 查看，` +
-            `或重跑 webaiapi login ${providerName} 刷新凭证`,
+          ModelRouter.unavailableMessage(providerName),
         );
       }
     } catch (error) {

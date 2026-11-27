@@ -87,6 +87,14 @@ function boolFlag(flags: Record<string, string | boolean>, name: string): boolea
   return flags[name] === true;
 }
 
+/** 取一个整数型 flag（`--limit 20`）。非法值返回 undefined（由调用方给默认）。 */
+function intFlag(flags: Record<string, string | boolean>, name: string): number | undefined {
+  const raw = flags[name];
+  if (typeof raw !== 'string' || raw.trim() === '') return undefined;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
 /* ==================================================================== */
 /* 帮助                                                                */
 /* ==================================================================== */
@@ -109,6 +117,8 @@ webaiapi —— 把 AI 聊天网页包装成 OpenAI 兼容接口
   webaiapi stop                                   停止服务（读 start 写的 PID 文件；--force 强杀）
   webaiapi model                                  可用模型 id 与配置建议（配客户端前先看它）
   webaiapi accounts                               账号与角色（多账号是否生效的权威视图）
+  webaiapi requests [--limit 50] [--hours 24]     查询请求归档（元数据：谁、多慢、成败）
+         [--errors] [--model X] [--account Y] [--from T] [--to T] [--json]
   webaiapi chatgpt-memories [--clear]             查看/清理 ChatGPT「记忆」（跨对话污染源）
   webaiapi status                                 运行状态（模型路由 / 辅助通道 / 请求池）
   webaiapi health                                 健康检查（各平台登录状态）
@@ -190,6 +200,12 @@ function renderAccounts(payload: Record<string, unknown>): string[] {
       cookies: number;
       roles: string[];
       cooldown_seconds: number;
+      cooldown_kind?: 'soft' | 'hard';
+      cooldown_reason?: string;
+      cooldown_streak?: number;
+      breaker_open?: boolean;
+      in_flight?: number;
+      available?: boolean;
       busy: boolean;
     }>
   >;
@@ -209,7 +225,19 @@ function renderAccounts(payload: Record<string, unknown>): string[] {
         `Cookie=${acc.cookies}`,
         `角色=${acc.roles.join('+')}`,
       ];
-      if (acc.cooldown_seconds > 0) parts.push(`冷却中(${acc.cooldown_seconds}s)`);
+      if (acc.cooldown_seconds > 0) {
+        const kind = acc.cooldown_kind === 'hard' ? 'hard' : 'soft';
+        const streak =
+          typeof acc.cooldown_streak === 'number' && acc.cooldown_streak > 1
+            ? `，第 ${acc.cooldown_streak} 次`
+            : '';
+        const reason = acc.cooldown_reason ? `，${acc.cooldown_reason.slice(0, 30)}` : '';
+        parts.push(`冷却中(${kind} ${acc.cooldown_seconds}s${streak}${reason})`);
+      }
+      if (acc.breaker_open) parts.push('熔断中');
+      if (typeof acc.in_flight === 'number' && acc.in_flight > 0) {
+        parts.push(`在途=${acc.in_flight}`);
+      }
       if (acc.busy) parts.push('使用中');
       lines.push(parts.join('  '));
     }
@@ -439,6 +467,126 @@ async function cmdAccounts(): Promise<number> {
     return 1;
   }
   console.log(renderAccounts(payload).join('\n'));
+  return 0;
+}
+
+/** `YYYY-MM-DD HH:mm:ss`（本地时区，固定宽度便于对齐）。 */
+function formatLocalTime(iso: string | undefined): string {
+  if (!iso) return '-';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '-';
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  );
+}
+
+/** 毫秒 → 短格式。 */
+function formatMs(ms: number | undefined): string {
+  if (ms === undefined || !Number.isFinite(ms) || ms <= 0) return '-';
+  return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+
+/**
+ * `webaiapi requests` —— 查询 `logs/requests.jsonl`（请求元数据）。
+ *
+ * 与 `logs/api_requests.log` 的分工：那份记**内容**（提示词/回复），这份记**元数据**。
+ * 所以这里能回答「上周三那次失败是谁、慢在哪」，且**不需要服务在跑**（直接读文件）。
+ */
+async function cmdRequests(flags: Record<string, string | boolean>): Promise<number> {
+  const { parseTimeArg, queryRequestRecords } = await import('./log/request-query.js');
+  const { requestArchivePath } = await import('./log/request-archive.js');
+
+  const result = await queryRequestRecords({
+    path: requestArchivePath(),
+    limit: intFlag(flags, 'limit') ?? 50,
+    hours: intFlag(flags, 'hours'),
+    from: parseTimeArg(strFlag(flags, 'from')),
+    to: parseTimeArg(strFlag(flags, 'to')),
+    model: strFlag(flags, 'model'),
+    account: strFlag(flags, 'account'),
+    platform: strFlag(flags, 'platform'),
+    outcome: strFlag(flags, 'outcome'),
+    errorsOnly: boolFlag(flags, 'errors') || boolFlag(flags, 'failed'),
+    clientIp: strFlag(flags, 'ip'),
+    userAgent: strFlag(flags, 'ua'),
+    requestId: strFlag(flags, 'id'),
+  });
+
+  if (boolFlag(flags, 'json')) {
+    console.log(JSON.stringify(result, null, 2));
+    return 0;
+  }
+
+  if (result.missing) {
+    console.log(
+      `没有请求归档: ${result.path}\n` +
+        '  服务产生第一个请求后会自动创建；若设了 REQUEST_ARCHIVE_ENABLED=false 则不会记录。',
+    );
+    return 0;
+  }
+
+  if (result.matched === 0) {
+    console.log(
+      `没有匹配的请求记录（扫描 ${result.scanned} 行）。\n` +
+        '  提示：去掉筛选条件，或用 `--hours 24` / `--limit 200` 放宽范围。',
+    );
+    return 0;
+  }
+
+  const header = [
+    padDisplay('时间', 20),
+    padDisplay('模型', 14),
+    padDisplay('账号', 24),
+    padDisplay('结果', 12),
+    padDisplay('状态', 5),
+    padDisplay('耗时', 8),
+    padDisplay('首帧', 8),
+    padDisplay('字符', 7),
+    'req',
+  ].join('  ');
+  console.log(header);
+  console.log('-'.repeat(Math.min(header.length, 120)));
+
+  for (const record of result.records) {
+    const account =
+      record.platform && record.account ? `${record.platform}/${record.account}` : record.platform ?? '-';
+    console.log(
+      [
+        padDisplay(formatLocalTime(record.ts), 20),
+        padDisplay(record.model || '-', 14),
+        padDisplay(account, 24),
+        padDisplay(record.outcome || '-', 12),
+        padDisplay(String(record.status ?? '-'), 5),
+        padDisplay(formatMs(record.duration_ms), 8),
+        padDisplay(formatMs(record.ttfb_ms), 8),
+        padDisplay(String(record.chars ?? 0), 7),
+        (record.request_id ?? '').slice(0, 24),
+      ].join('  '),
+    );
+  }
+
+  const s = result.summary;
+  const outcomeParts = Object.entries(s.byOutcome)
+    .sort((a, b) => b[1] - a[1])
+    .map(([key, value]) => `${key}=${value}`)
+    .join(' ');
+  const accountParts = Object.entries(s.byAccount)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([key, value]) => `${key}=${value}`)
+    .join(' ');
+
+  console.log('');
+  console.log(`归档: ${result.path}（扫描 ${result.scanned} 行，匹配 ${result.matched} 条，显示最近 ${result.records.length} 条）`);
+  console.log(
+    `汇总: 成功 ${s.ok} / 非成功 ${s.failed} | 平均耗时 ${formatMs(s.avgDurationMs)} / ` +
+      `最长 ${formatMs(s.maxDurationMs)} | 平均首帧 ${formatMs(s.avgTtfbMs)} | 输出 ${s.totalChars} 字符`,
+  );
+  if (outcomeParts) console.log(`按结果: ${outcomeParts}`);
+  if (accountParts) console.log(`按账号: ${accountParts}`);
+
   return 0;
 }
 
@@ -676,6 +824,11 @@ export async function runCli(argv: ReadonlyArray<string> = process.argv): Promis
 
     case 'accounts':
       return cmdAccounts();
+
+    /* `webaiapi requests`：查询请求元数据归档（不需要服务在跑，直接读文件）。 */
+    case 'requests':
+    case 'reqs':
+      return cmdRequests(flags);
 
     /* `webaiapi chatgpt-memories`：查看/清理 ChatGPT「记忆」。
      * ⚠️ 关掉设置里的「启用记忆」只停止**新增**，旧记忆**仍然生效**（2026-10-24 实测）。 */

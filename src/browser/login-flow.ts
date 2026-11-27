@@ -25,14 +25,15 @@
  * - 指纹完全一致 → 「这和账号 X 是同一个登录态」（可选覆盖 X / 另存新账号）
  * - 身份一致但指纹不同 → 「同一个人重新登录」（建议直接更新 X）
  */
-import { existsSync, rmSync } from 'node:fs';
+
 
 import { AuthCapture, LoginCancelledError } from './auth-capture.js';
 import {
-  authFilePath,
+  authFileCandidates,
   cookieFingerprint,
   listAccounts,
   loadAuth,
+  removeAuthAccount,
 } from './credentials.js';
 import {
   extractAccountInfoSync,
@@ -820,7 +821,10 @@ async function deleteAccount(ctx: {
 }): Promise<number> {
   const { platform, account, interactive, yes } = ctx;
 
-  const path = authFilePath(platform, account);
+  /* 兼容旧格式：`listAccounts()` 在目录里没有 `*.json` 时会回退到
+   * `auth/{platform}.json` 并报出虚拟账号 `default`。删除必须把这两种路径都覆盖，
+   * 否则「菜单里有这个账号，但删不掉」（2026-11-27 用户实测 GLM 账号）。 */
+  const candidates = authFileCandidates(platform, account);
   const auth = loadAuth(platform, { accountId: account });
   const label = auth?.account_info?.label ?? auth?.account_info?.identifier ?? '未知身份';
 
@@ -839,22 +843,16 @@ async function deleteAccount(ctx: {
     return 1;
   }
 
-  if (!existsSync(path)) {
-    // 走到这里只可能是「文件在 listAccounts 之后、删除之前被删了」，属于并发操作
-    console.error(`凭证文件不存在（可能已被删除）: ${path}`);
-    return 1;
-  }
-
-  try {
-    rmSync(path, { force: true });
-  } catch (error) {
-    console.error(`删除失败: ${String(error)}`);
+  const { deleted } = removeAuthAccount(platform, account);
+  if (deleted.length === 0) {
+    // 走到这里只可能是「文件在 listAccounts 之后、删除之前被删了」或权限问题
+    console.error(`凭证文件不存在或无法删除: ${candidates.join(' 或 ')}`);
     return 1;
   }
 
   const remaining = listAccounts(platform);
   console.log(`${cyan('✔')} 已删除 ${platform}/${account}（${label}）`);
-  console.log(`  文件: ${path}`);
+  for (const file of deleted) console.log(`  文件: ${file}`);
   console.log(
     remaining.length > 0
       ? `  剩余账号: ${remaining.join(', ')}`

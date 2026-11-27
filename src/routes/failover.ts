@@ -17,6 +17,7 @@
  * `while (true) { iterator.next() }`**，那样就丢掉了这层语言级保障。
  */
 import { notifyPlatformUsed } from '../server/session-refresh.js';
+import { noteAccountUsed } from '../browser/manager.js';
 import type { BaseProvider } from '../providers/base.js';
 import { getLastRawSse } from '../providers/chatglm-sse.js';
 import type { ChatRequest, ChatResponse } from '../providers/base.js';
@@ -24,6 +25,8 @@ import type { HistoryDB } from '../controllers/history-db.js';
 import type { ModelRouter } from '../controllers/router.js';
 import { logger as baseLogger } from '../log/logger.js';
 import { logAiPlatformRequest } from '../log/api-logger.js';
+import type { RequestMetrics } from '../log/request-metrics.js';
+import { classifyFailure, verdictFor, type FailureKind } from '../providers/failure.js';
 import { errorMessage, PlatformUnavailableError } from '../utils/errors.js';
 import {
   extractPlatformName,
@@ -78,6 +81,55 @@ export function buildReparseInput(parseSource: string, fullResponse: string): st
 /** 故障切换流的一步：`[响应分片, 平台名]`。 */
 export type FailoverChunk = [ChatResponse, string];
 
+/** 允许 provider 在分片元数据里标注失败分类（`chatglm` 的限流/登录态等）。 */
+function failureKindOf(chunk: ChatResponse): FailureKind | undefined {
+  const raw = chunk.metadata?.['failure_kind'];
+  if (typeof raw !== 'string' || raw === '') return undefined;
+  const known: ReadonlyArray<FailureKind> = [
+    'rate_limit',
+    'quota_exhausted',
+    'session_dead',
+    'content_blocked',
+    'request_invalid',
+    'page_broken',
+    'transient',
+    'unknown',
+  ];
+  return known.includes(raw as FailureKind) ? (raw as FailureKind) : 'unknown';
+}
+
+/** 从分片元数据里取「建议等待秒数」（provider 知道冷却窗口时给出）。 */
+function retryAfterOf(chunk: ChatResponse): number | undefined {
+  const raw = chunk.metadata?.['retry_after_seconds'];
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : undefined;
+}
+
+/**
+ * 把一次失败包装成**带处置信息**的错误。
+ *
+ * `rotatable=false` 的错误会被上层立即终止轮转 —— 这不是「这个号不行」，
+ * 而是「这次请求本身不行」，继续换号只会把无效请求放大 N 倍。
+ */
+function unavailableError(
+  platform: string,
+  message: string,
+  kind?: FailureKind,
+  retryAfterSeconds?: number,
+): PlatformUnavailableError {
+  const verdict = kind ? verdictFor(kind) : classifyFailure({ error: message });
+  return new PlatformUnavailableError(platform, verdict.userMessage || message, {
+    rotatable: verdict.rotatable,
+    failureKind: verdict.kind,
+    ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+  });
+}
+
+/** 该错误是否值得继续换候选。 */
+function isRotatable(error: unknown): boolean {
+  if (error instanceof PlatformUnavailableError) return error.rotatable;
+  return true;
+}
+
 /**
  * 带跨平台故障切换的流式响应生成器。
  *
@@ -94,6 +146,13 @@ export async function* streamWithFailover(
   chatRequest: ChatRequest,
   historyDb: HistoryDB,
   requestId = 'unknown',
+  /**
+   * 本次请求的指标收集器（可选）。
+   *
+   * 用它把「最终是哪个平台/账号服务的」写进指标行 —— 这是并发下唯一安全的
+   * 传递方式（模块级变量会被并行请求互相覆盖）。
+   */
+  metrics?: RequestMetrics,
 ): AsyncGenerator<FailoverChunk> {
   const originalMessage = chatRequest.message;
   const convId = chatRequest.conversation_id ?? null;
@@ -138,6 +197,10 @@ export async function* streamWithFailover(
       const candidate = all[idx];
       if (!candidate) continue;
       const [platform, provider] = candidate;
+      // 记录「实际是哪个账号在服务」，指标行/归档靠它区分。
+      metrics?.setAccount(platform, provider.getAccountId());
+      // 记录使用时刻：会话保鲜据此跳过「刚用过」的账号（避免两个浏览器同时用）。
+      noteAccountUsed(platform, provider.getAccountId());
 
       /* ===== 会话复用：只补发增量 =====
        * 仅对**第一个候选平台**且该平台支持网页会话复用（chatglm）时启用；
@@ -192,25 +255,36 @@ export async function* streamWithFailover(
 
         // ⚠️ `for await` 在 break/throw/return 时都会调用生成器的 return()
         //    → provider 的 finally 释放串行锁。不要改成手动 next()。
+        let failureKind: FailureKind | undefined;
+        let retryAfter: number | undefined;
         for await (const chunk of provider.chatStream(chatRequest)) {
           // 纯错误（无任何内容）视为本次尝试失败，允许切换到下一个平台
           if (chunk.error && !(chunk.content ?? '').trim()) {
             emptyError = chunk.error;
+            failureKind = failureKindOf(chunk);
+            retryAfter = retryAfterOf(chunk);
             break;
           }
           started = true;
-          if ((chunk.content ?? '').trim()) emittedContent = true;
+          if ((chunk.content ?? '').trim()) {
+            emittedContent = true;
+            metrics?.markFirstChunk();
+          }
+          metrics?.addChars((chunk.content ?? '').length);
           yield [chunk, platform];
         }
 
         if (emptyError !== null) {
-          throw new PlatformUnavailableError(platform, `返回空内容: ${emptyError}`);
+          throw unavailableError(platform, emptyError, failureKind, retryAfter);
         }
 
         if (!emittedContent) {
+          // 零产出是**不确定**的失败（限流 / 页面结构变化 / 空回复都可能），
+          // 保持可轮换 —— 但不要罚号（没有明确证据）。
           throw new PlatformUnavailableError(
             platform,
             '本轮没有任何输出（限流 / 页面结构变化 / 空回复）',
+            { rotatable: true, failureKind: 'unknown' },
           );
         }
 
@@ -218,6 +292,15 @@ export async function* streamWithFailover(
       } catch (error) {
         if (started) {
           // 已开始 yield，不能切换（客户端已收到部分响应）
+          throw error;
+        }
+        if (!isRotatable(error)) {
+          /* 确定性失败（内容审核 / 请求超长 / 页面结构变化）：
+           * 换任何平台都是同一个结果 → 立即终止，别把无效请求放大 N 倍，
+           * 也别把它伪装成「账号不可用、稍后再试」。 */
+          logger.warn(
+            `mix 终止轮转（不可重试的失败）：${errorMessage(error)}`,
+          );
           throw error;
         }
         lastError = error;
@@ -229,8 +312,12 @@ export async function* streamWithFailover(
       }
     }
 
-    // 所有平台都失败
-    throw new PlatformUnavailableError('mix', lastError ? errorMessage(lastError) : 'all platforms failed');
+    // 所有平台都失败：保留最后一次失败的真实分类（code / retryAfter 不能被抹掉）
+    if (lastError instanceof PlatformUnavailableError) throw lastError;
+    throw new PlatformUnavailableError(
+      'mix',
+      lastError ? errorMessage(lastError) : 'all platforms failed',
+    );
   }
 
   /* ===== 平台名模型：直接调用对应平台的 Browser Provider ===== */
@@ -273,6 +360,8 @@ export async function* streamWithFailover(
     const active = candidate.provider;
     const activePlatform = platformOf(active.platform);
     let emitted = false;
+    metrics?.setAccount(activePlatform, active.getAccountId());
+    noteAccountUsed(activePlatform, active.getAccountId());
 
     try {
       /* 每个候选都从「完整提示词」重新起算：会话复用只对**同平台**有效，
@@ -299,14 +388,22 @@ export async function* streamWithFailover(
       });
 
       let emptyError: string | null = null;
+      let failureKind: FailureKind | undefined;
+      let retryAfter: number | undefined;
       for await (const chunk of active.chatStream(chatRequest)) {
         // 纯错误（无内容）记录下来，循环结束后再抛出，
         // 保证生成器被正常关闭（否则 provider 的串行锁不会释放）
         if (chunk.error && !(chunk.content ?? '').trim()) {
           emptyError = chunk.error;
+          failureKind = failureKindOf(chunk);
+          retryAfter = retryAfterOf(chunk);
           break;
         }
-        if ((chunk.content ?? '').trim()) emitted = true;
+        if ((chunk.content ?? '').trim()) {
+          emitted = true;
+          metrics?.markFirstChunk();
+        }
+        metrics?.addChars((chunk.content ?? '').length);
         logger.debug(
           `[_stream_with_failover] yield chunk, content_len=${chunk.content?.length ?? 0}`,
         );
@@ -315,7 +412,7 @@ export async function* streamWithFailover(
 
       if (emptyError !== null) {
         // 让上层把真实原因返回给客户端，避免「空回复 + 无任何说明」
-        throw new PlatformUnavailableError(activePlatform, `返回空内容: ${emptyError}`);
+        throw unavailableError(activePlatform, emptyError, failureKind, retryAfter);
       }
       /* ⚠️ 2026-10-27：零产出同样是失败 —— 静默返回空会让客户端只能说
        * 「本轮没有任何输出」，既没有原因也不能自动换账号 ✗ */
@@ -323,6 +420,7 @@ export async function* streamWithFailover(
         throw new PlatformUnavailableError(
           activePlatform,
           '本轮没有任何输出（限流 / 页面结构变化 / 空回复）',
+          { rotatable: true, failureKind: 'unknown' },
         );
       }
       return;
@@ -333,6 +431,11 @@ export async function* streamWithFailover(
       if (emitted) {
         // 已经吐出去内容了 → 重试会造成重复输出，只能如实报错
         logger.warn(`[_stream_with_failover] ${candidate.label} 输出中途失败（不重试）：${reason}`);
+        throw lastError;
+      }
+      /* 不可重试的失败：换候选（甚至换平台）都是同一个结果 —— 立即终止。 */
+      if (!isRotatable(error)) {
+        logger.warn(`[_stream_with_failover] ${candidate.label} 确定性失败，终止轮转：${reason}`);
         throw lastError;
       }
       if (!candidate.isAux) {

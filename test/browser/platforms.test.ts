@@ -10,6 +10,7 @@ import {
   PLATFORMS_WITH_PROVIDER,
   extractAccountInfoSync,
   filterCookiesForPlatform,
+  pageBelongsToPlatform,
   identityStrength,
   isKnownPlatform,
   parseDeepseekUserInfo,
@@ -404,5 +405,32 @@ describe('filterCookiesForPlatform', () => {
 
   it('没有 domain 的 cookie 会被丢掉（不能判断归属）', () => {
     expect(filterCookiesForPlatform([{ name: 'n', value: 'v' }], 'chatgpt')).toEqual([]);
+  });
+});
+
+/**
+ * 主通道多个 Provider **共用同一个页面**（`peekPage()`）。
+ * 判断「页面还是不是我的」只能靠域名 —— 只看 `isClosed()` 会跑到别人的页面
+ * 上做探测（2026-11-21 实测：切到 chatgpt 再切回 deepseek 直接判「登录态失效」）。
+ */
+describe('pageBelongsToPlatform', () => {
+  it('同域 / 子域都算自己的', () => {
+    expect(pageBelongsToPlatform('deepseek', 'https://chat.deepseek.com/a/chat')).toBe(true);
+    expect(pageBelongsToPlatform('deepseek', 'https://deepseek.com/')).toBe(true);
+    expect(pageBelongsToPlatform('chatglm', 'https://chatglm.cn/main/alltoolsdetail')).toBe(true);
+    expect(pageBelongsToPlatform('chatgpt', 'https://chatgpt.com/c/123')).toBe(true);
+  });
+
+  it('⭐ 别的平台 / about:blank / 空串都不算', () => {
+    expect(pageBelongsToPlatform('deepseek', 'https://chatgpt.com/')).toBe(false);
+    expect(pageBelongsToPlatform('deepseek', 'https://chatglm.cn/main/chat')).toBe(false);
+    expect(pageBelongsToPlatform('chatglm', 'https://chat.deepseek.com/')).toBe(false);
+    expect(pageBelongsToPlatform('deepseek', 'about:blank')).toBe(false);
+    expect(pageBelongsToPlatform('deepseek', '')).toBe(false);
+    expect(pageBelongsToPlatform('deepseek', 'not a url')).toBe(false);
+  });
+
+  it('相似域名不能被误判（deepseek.com.evil.com）', () => {
+    expect(pageBelongsToPlatform('deepseek', 'https://deepseek.com.evil.com/')).toBe(false);
   });
 });

@@ -95,10 +95,19 @@ export interface ToolMaps {
   name: Record<string, string>;
   /** 工具名 → { 归一化参数名（仅小写字母）→ 客户端原始参数名 }。 */
   param: Record<string, Record<string, string>>;
+  /**
+   * 工具名 → 它的参数面（归一化参数名集合）。
+   *
+   * 用途：别名兜底匹配时**校验语义**。只看名字会把 `memory_write` 当成
+   * 「写文件」工具（名字里有 `write`），于是把 `write_file` 解析成它、
+   * 再把 `file_path` 原样塞过去 → 客户端报「未知参数 file_path」。
+   * 空/缺省 = 没有 schema 信息，保持旧行为（不拦）。
+   */
+  props?: Record<string, ReadonlySet<string>>;
 }
 
 /** 空映射表（等价于 Python 版全局变量未初始化时的行为）。 */
-export const EMPTY_TOOL_MAPS: ToolMaps = { name: {}, param: {} };
+export const EMPTY_TOOL_MAPS: ToolMaps = { name: {}, param: {}, props: {} };
 
 /** 归一化参数名：只保留字母后小写（`filePath` → `filepath`）。 */
 export function normalizeParamKey(name: string): string {
@@ -156,19 +165,59 @@ export function createToolMaps(tools: ReadonlyArray<ToolDefinition>): ToolMaps {
   }
 
   const param: Record<string, Record<string, string>> = {};
+  const propsByTool: Record<string, ReadonlySet<string>> = {};
   for (const tool of tools) {
     const toolName = toolNameOf(tool);
-    const props = tool?.function?.parameters?.properties;
-    if (!toolName || !props || typeof props !== 'object') continue;
+    const properties = tool?.function?.parameters?.properties;
+    if (!toolName || !properties || typeof properties !== 'object') continue;
 
     const paramMap: Record<string, string> = {};
-    for (const paramName of Object.keys(props)) {
+    for (const paramName of Object.keys(properties)) {
       paramMap[normalizeParamKey(paramName)] = paramName;
     }
     param[toolName] = paramMap;
+    propsByTool[toolName] = new Set(Object.keys(paramMap));
   }
 
-  return { name, param };
+  return { name, param, props: propsByTool };
+}
+
+/**
+ * 工具的 schema 是否**真的**像某一类文件工具。
+ *
+ * 为什么需要：`resolveToolName` 的别名兜底原来只做「归一化名包含 kind」，
+ * 于是 `memory_write`（记忆工具，参数 content/scope/target/source）
+ * 会被当成写文件工具。实测链路：
+ *
+ * ```text
+ * 模型输出 write_file(file_path, content)
+ *   → 名字兜底命中 memory_write（因为含 "write"）
+ *   → 参数原样保留 file_path
+ *   → 客户端报「未知参数 file_path」（2026-11-21 用户截图）
+ * ```
+ *
+ * 这里用**参数面**做第二道判断：名字像还不够，schema 也得像。
+ * 没有 schema 信息（`undefined`）时返回 true，保持旧行为不误伤。
+ */
+function schemaLooksLikeKind(kind: string, props: ReadonlySet<string> | undefined): boolean {
+  if (!props || props.size === 0) return true;
+
+  const has = (names: readonly string[]): boolean => names.some((n) => props.has(n));
+  const hasPath = has(['filepath', 'path', 'filename', 'targetfile', 'targetdirectory']);
+  const hasContent = has(['content', 'filecontent', 'data']);
+  const hasOld = has(['oldstr', 'oldtext', 'oldstring', 'search', 'find', 'pattern']);
+  const hasNew = has(['newstr', 'newtext', 'newstring', 'replace', 'replacement']);
+
+  switch (kind) {
+    case 'write':
+      return hasPath && hasContent && !hasOld;
+    case 'edit':
+      return hasOld && hasNew;
+    case 'read':
+      return hasPath && !hasContent && !hasOld;
+    default:
+      return true; // 其它语义（执行/搜索…）没有统一参数面，不做限制
+  }
 }
 
 /**
@@ -202,9 +251,15 @@ export function resolveToolName(
     const real = maps.name[kind];
     if (real && allowed.includes(real)) return real;
 
-    // 兜底：在客户端工具里找归一化名含该语义的
+    // 兜底：在客户端工具里找归一化名含**该语义任一词**的
+    // （write 组含 create/newfile：`create_file` 不该因为不含 "write" 就被漏掉）。
+    // ⚠️ 必须同时校验 **schema**：只看名字会把 `memory_write` 当成写文件工具
+    //    （名字含 write，但参数是 content/scope/target/source）。
     for (const a of allowed) {
-      if (normalizeToolName(a).includes(kind)) return a;
+      const normA = normalizeToolName(a);
+      if (!keys.some((k) => normA.includes(k))) continue;
+      if (!schemaLooksLikeKind(kind, maps.props?.[a])) continue;
+      return a;
     }
   }
 
@@ -393,8 +448,6 @@ export function filterUnknownToolCalls(
   }
 
   const realNameSet = new Set<string>(realNames);
-  /** 兼容 AI 输出标准名（Write/Read/SearchReplace/Edit）的情况。 */
-  const COMPAT_STANDARD_NAMES = new Set(['Write', 'Read', 'SearchReplace', 'Edit']);
 
   const valid: ToolCallPayload[] = [];
   const dropped: ToolCallPayload[] = [];
@@ -428,12 +481,11 @@ export function filterUnknownToolCalls(
       continue;
     }
 
-    // 映射不了、但属于兼容标准名 → 保留（客户端也许本身就是标准名风格）
-    if (COMPAT_STANDARD_NAMES.has(name)) {
-      valid.push(tc);
-      continue;
-    }
-
+    /* ⚠️ 曾经这里对 `Write`/`Read`/`SearchReplace`/`Edit` 做「兼容保留」，
+     * 理由是「客户端也许本身就是标准名风格」。但那时 `tools` **非空**且列表里
+     * 没有这个名字 —— 客户端执行工具时按自己的注册表校验，保留只会让它报
+     * 「未知工具 Write」。现在一律丢弃：上层会触发动作恢复轮，
+     * 提示词里带真实工具名，模型可自我纠正。 */
     dropped.push(tc);
   }
 
