@@ -33,7 +33,12 @@ import { ensureFirefox } from '../browser/ensure-firefox.js';
 import { loadAccountState, startAccountStateFlush } from '../browser/account-state.js';
 import { listAccounts } from '../browser/credentials.js';
 import { PLATFORM_IDS } from '../browser/platforms.js';
-import { disposeAllChannels, disposeSharedBrowser, isAccountAvailable } from '../browser/manager.js';
+import {
+  disposeAllChannels,
+  disposeSharedBrowser,
+  flushChannelStates,
+  isAccountAvailable,
+} from '../browser/manager.js';
 import { registerChatRoutes } from '../routes/chat.js';
 import { registerMetaRoutes, runStartupTasks, startPeriodicHistoryCleanup } from '../routes/meta.js';
 import { waitForBackgroundTasks } from '../routes/compress.js';
@@ -50,6 +55,9 @@ let accountStateFlush: { stop: () => void; flush: () => void } | null = null;
 
 /** 请求归档的周期清理定时器。 */
 let archiveCleanupTimer: NodeJS.Timeout | null = null;
+
+/** 槽位状态（cookie + localStorage）周期落盘的定时器。 */
+let slotStateFlushTimer: NodeJS.Timeout | null = null;
 
 /**
  * 初始化 API Key 管理器。
@@ -316,6 +324,15 @@ export async function startServer(): Promise<number> {
   }, 24 * 60 * 60 * 1000);
   archiveCleanupTimer.unref?.();
 
+  /* 槽位状态周期落盘（60s）：不落盘时崩一次进程，#2/#3 就会退回「新设备」。
+   * 真正兜底仍然是 shutdown 里那次同步 flush。 */
+  slotStateFlushTimer = setInterval(() => {
+    void flushChannelStates().catch((error) => {
+      logger.debug(`槽位状态周期落盘失败: ${errorMessage(error)}`);
+    });
+  }, 60_000);
+  slotStateFlushTimer.unref?.();
+
   await runStartupTasks();
   periodicCleanup = startPeriodicHistoryCleanup();
 
@@ -405,9 +422,16 @@ export async function startServer(): Promise<number> {
       clearInterval(archiveCleanupTimer);
       archiveCleanupTimer = null;
     }
+    if (slotStateFlushTimer) {
+      clearInterval(slotStateFlushTimer);
+      slotStateFlushTimer = null;
+    }
     stopSessionRefreshLoop();
     await waitForBackgroundTasks();
     try {
+      /* 先落盘槽位状态（cookie + localStorage），再关 context ——
+       * 顺序反了就什么都存不下来了（2026-12-01） */
+      await flushChannelStates();
       await disposeAllChannels();
       await disposeSharedBrowser();
       logger.info('浏览器资源已清理');

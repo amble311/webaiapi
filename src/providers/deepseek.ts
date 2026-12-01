@@ -47,7 +47,7 @@ import { evaluateFn } from '../browser/js-eval.js';
 import { Mutex } from '../utils/mutex.js';
 import { BaseProvider, type ChatRequest, type ChatResponse } from './base.js';
 import { extractDeepseekSse } from './deepseek-sse.js';
-import { setLastRawSse } from './chatglm-sse.js';
+
 
 /** 平台名（也用作账号状态的命名空间）。 */
 const PLATFORM = 'deepseek';
@@ -400,7 +400,11 @@ export class DeepSeekBrowserProvider extends BaseProvider {
     const state = await this.probeSession(page);
     if (state === 'expired') {
       logger.warn(`[deepseek] ${this.accountId} 进入平台时检测到网页登录态已失效，尝试补种一次`);
-      await this.ensureToken(page);
+      /* ⚠️ 这里必须**强制覆盖**（2026-12-01 多账号）：登录与运行共用一个档案时，
+       * 档案里可能刚登录的是**另一个账号**（token 属于 B，cookie 已被换成 A）。
+       * 此时页面判 expired，若「有 token 就不覆盖」，就会一直用 B 的 token + A 的 cookie
+       * → 永远 40003。补种只在**已经判定失效之后**发生，不会碰正常的会话。 */
+      await this.forceReseedToken(page);
       const retry = await this.probeSession(page);
       if (retry === 'expired') throw this.sessionExpiredError();
       if (retry === 'ok') logger.info('[deepseek] 补种 token 后登录态恢复正常');
@@ -434,6 +438,36 @@ export class DeepSeekBrowserProvider extends BaseProvider {
     }
     await navigateTo(CHAT_URL);
     await sleep(2000);
+  }
+
+  /**
+   * **强制**用凭证里的 token 覆盖页面 token，并重载。
+   *
+   * 只在「已经判定登录态失效」之后调用（`ensurePage` 的补种分支）——
+   * 典型场景是共用档案里残留着**另一个账号**的 token：cookie 是 A 的、
+   * token 是 B 的 → 40003。此时覆盖成凭证里的 A token 才能恢复。
+   *
+   * ⚠️ 正常路径**绝不**调用它：页面里的 token 是应用轮换出的更新版本，
+   * 用旧 token 覆盖会直接把会话弄失效（2026-11-30 事故）。
+   */
+  private async forceReseedToken(page: Page): Promise<void> {
+    const token = String(loadAuth(PLATFORM, { accountId: this.accountId })?.bearer ?? '');
+    if (!token) return;
+
+    try {
+      await page.evaluate((value: string) => {
+        try {
+          localStorage.setItem('userToken', JSON.stringify({ value, __version: '0' }));
+        } catch (e) {
+          // 忽略
+        }
+      }, token);
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await sleep(2000);
+      logger.info(`[deepseek] 已用凭证里的 token 覆盖页面 token 并重载（账号 ${this.accountId}）`);
+    } catch (error) {
+      logger.warn(`[deepseek] 强制补种 token 失败: ${String(error)}`);
+    }
   }
 
   /**
@@ -651,19 +685,24 @@ export class DeepSeekBrowserProvider extends BaseProvider {
       const raw = await this.readCapture(page);
       if (raw) {
         const parsed = extractDeepseekSse(raw);
-        // 把材料交给路由层（动作恢复轮会用它，见 chatglm 的同名机制）
-        setLastRawSse({ text: parsed.answer, think: parsed.thinking, toolCalls: [] });
+        /* 把材料**随分片**交给路由层（动作恢复轮会用它，见 chatglm 的同名机制）。
+         * ⚠️ 不写模块级全局：多实例并行时会串台（2026-12-01）。 */
+        const sse = {
+          text: parsed.answer,
+          think: parsed.thinking,
+          toolCalls: [] as unknown[],
+        };
 
         if (parsed.answer.length > emitted.length && parsed.answer.startsWith(emitted)) {
           const delta = parsed.answer.slice(emitted.length);
           emitted = parsed.answer;
           lastGrowth = Date.now();
-          yield { content: delta, model: this.models[0] };
+          yield { content: delta, model: this.models[0], metadata: { sse } };
         } else if (parsed.answer !== emitted && parsed.answer.length > emitted.length) {
           // 增量不是简单追加（整段改写）→ 保守起见把差异整段吐出去
           emitted = parsed.answer;
           lastGrowth = Date.now();
-          yield { content: parsed.answer, model: this.models[0] };
+          yield { content: parsed.answer, model: this.models[0], metadata: { sse } };
         }
 
         if (parsed.finished) {

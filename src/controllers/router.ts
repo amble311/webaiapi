@@ -23,20 +23,15 @@ import {
   accountCooldownInfo,
   accountInFlight,
   clearAccountRole,
-  getAccountRole,
   isAccountAvailable,
   isAccountBreakerOpen,
   isAccountBusy,
   markAccountFailureHard,
   setAccountRole,
 } from '../browser/manager.js';
-import {
-  cookieFingerprint,
-  type AuthRecord,
-  listAccounts,
-  loadAuth,
-} from '../browser/credentials.js';
+import { listAccounts, loadAuth } from '../browser/credentials.js';
 import { PLATFORMS_WITH_PROVIDER } from '../browser/platforms.js';
+import { buildSlotMap } from '../browser/slots.js';
 import { logger } from '../log/logger.js';
 import { getAvailableModelsList } from '../config.js';
 import { ChatGLMBrowserProvider } from '../providers/chatglm.js';
@@ -111,7 +106,26 @@ export const PROVIDER_IMPLEMENTED_PLATFORMS: readonly string[] = Object.keys(PRO
 export type MixCandidate = [name: string, provider: BaseProvider, accountCount: number];
 
 /** 账号总览条目（`/v1/status` 用）。 */
+/**
+ * 从账号池里挑出**此刻能接活**的实例（不忙、不在冷却/熔断）。
+ *
+ * 抽成纯函数的原因：这是「多账号并行」的核心语义 —— 两个并发请求必须拿到
+ * **不同**的实例才不会互相抢页面；而池的构造要碰浏览器，没法直接单测。
+ */
+export function pickAvailableFromPool<T extends { getAccountId(): string }>(
+  pool: readonly T[],
+  isBusy: (accountId: string) => boolean,
+  isAvailable: (accountId: string) => boolean,
+): T[] {
+  return pool.filter((provider) => {
+    const acc = provider.getAccountId();
+    return !isBusy(acc) && isAvailable(acc);
+  });
+}
+
 export interface AccountSummaryItem {
+  /** **实例槽位号**（1、2、3…）：同号账号共用同一个浏览器实例槽位。 */
+  slot: number;
   account_id: string;
   identity: string;
   cookies: number;
@@ -136,6 +150,17 @@ export class ModelRouter {
   /** Provider 注册表（键 = 平台名）。 */
   readonly providers = new Map<string, BaseProvider>();
 
+  /**
+   * 每个平台的**账号池**（按实例槽位顺序，slot 1 在最前）。
+   *
+   * - slot 1：不带 `channelKey`，用共享主页（持久化档案里的登录态）；
+   * - slot ≥2：带 `channelKey = platform:account`，用**独立 context**（cookie 隔离）。
+   *
+   * 路由在 `getProvider` 里按「不忙 / 可用」挑一个 —— 这样同平台的两个账号
+   * 可以真正并行，而不是排队等同一把锁。
+   */
+  readonly pools = new Map<string, BaseProvider[]>();
+
   /** 模型名 → Provider 名。 */
   readonly modelToProvider = new Map<string, string>();
 
@@ -146,8 +171,6 @@ export class ModelRouter {
    * 有了它辅助任务才能与主对话**同时**跑。为空时辅助任务回落到主通道（串行，原行为）。
    */
   readonly auxProviders = new Map<string, BaseProvider>();
-
-  private auxLastScan = 0;
 
   /**
    * 主通道最近一次使用的平台 —— 辅助通道候选据此**优先同平台**。
@@ -184,10 +207,7 @@ export class ModelRouter {
     'deepseek',
   ];
 
-  /** 运行中惰性重扫辅助通道的最小间隔（秒）：登录完第二个账号后**免重启**。 */
-  private static readonly AUX_RESCAN_INTERVAL = 30;
-
-  /**
+    /**
    * 登录态失效的账号先「关」多久（秒）。
    *
    * 不设永久：用户重新登录后，最多等这么久就自动恢复尝试（否则一次失效 + 重启
@@ -243,6 +263,31 @@ export class ModelRouter {
   }
 
   /**
+   * 一个平台的账号，按**实例槽位**顺序排好（slot 1 在最前）。
+   *
+   * 顺序按凭证的 `captured_at` 升序（先登录的是 1 号），缺失时间戳按 0 处理，
+   * 时间相同再按账号 id —— 保证**重启后编号不漂移**。
+   */
+  static orderedAccounts(platform: string): string[] {
+    let ids: string[] = [];
+    try {
+      ids = listAccounts(platform);
+    } catch (error) {
+      logger.warn(`[slot] 枚举 ${platform} 账号失败: ${String(error)}`);
+      return [];
+    }
+
+    const entries = ids.map((id) => {
+      const auth = loadAuth(platform, { accountId: id });
+      const capturedAt = Number(auth?.captured_at ?? 0);
+      return { id, capturedAt: Number.isFinite(capturedAt) && capturedAt > 0 ? capturedAt : 0 };
+    });
+
+    const slots = buildSlotMap(entries);
+    return [...slots.entries()].sort((a, b) => a[1] - b[1]).map(([id]) => id);
+  }
+
+  /**
    * 注册**所有**实现了 Provider 的平台。
    *
    * ⚠️⚠️ 2026-10-16 实测 bug：这里原来**写死只注册 chatglm**
@@ -260,9 +305,42 @@ export class ModelRouter {
         logger.warn(`[main] 平台 ${platform} 声明了 providerImplemented 但没有工厂，跳过`);
         continue;
       }
-      // 主通道账号**随机**分配（另一个账号自动成为辅助通道，见 setupAuxChannels）
-      const accountId = ModelRouter.pickRandomMainAccount(platform);
-      this.registerProvider(platform, factory(accountId));
+
+      /* 账号 → 实例槽位（1、2、3…）：slot 1 用共享主页，其余各自独立 context。
+       * 编号稳定（按 captured_at），重启不会漂移。 */
+      const ordered = ModelRouter.orderedAccounts(platform);
+      const pinned = (process.env['CHATGLM_MAIN_ACCOUNT'] ?? '').trim();
+      const mainAccount =
+        (pinned && ordered.includes(pinned) ? pinned : ordered[0]) ||
+        ModelRouter.pickRandomMainAccount(platform);
+
+      const pool: BaseProvider[] = [];
+      try {
+        pool.push(factory(mainAccount));
+      } catch (error) {
+        logger.warn(`[slot] 创建 ${platform}/${mainAccount} 失败: ${String(error)}`);
+      }
+
+      for (const acc of ordered) {
+        if (acc === mainAccount) continue;
+        try {
+          // 非 1 号账号：独立上下文（channelKey）→ cookie 与页面都不与他人共享
+          pool.push(factory(acc, `${platform}:${acc}`));
+        } catch (error) {
+          logger.warn(`[slot] 创建 ${platform}/${acc} 实例失败: ${String(error)}`);
+        }
+      }
+
+      this.pools.set(platform, pool);
+      const main = pool[0];
+      if (main) this.registerProvider(platform, main);
+
+      if (ordered.length > 1) {
+        logger.info(
+          `[slot] ${platform} 共 ${ordered.length} 个账号 → ` +
+            ordered.map((acc, i) => `${i + 1}=${acc}`).join(', '),
+        );
+      }
     }
     logger.info(`已注册 ${this.providers.size} 个 Browser Provider`);
   }
@@ -306,27 +384,13 @@ export class ModelRouter {
     );
   }
 
-  /** 取凭证的账号身份标识（用于判断「是不是同一个账号」）。 */
-  private static identityOf(auth: AuthRecord | null | undefined): string {
-    const info = auth?.account_info ?? {};
-    return String(info.identifier ?? '') || String(info.label ?? '');
-  }
+  
 
-  /** Cookie 指纹（把两个凭证文件其实是同一登录会话的情况识别出来）。 */
-  private static cookieFingerprintOf(auth: AuthRecord | null | undefined): string {
-    return cookieFingerprint(auth?.cookies);
-  }
+  
 
-  /** 主通道**当前**用的账号（provider 被限流换号后这里会跟着变）。 */
-  private currentMainAccount(platform: string): string {
-    return this.providers.get(platform)?.getAccountId() || 'default';
-  }
+  
 
-  /** 该账号是否归主通道使用（避免辅助通道和主通道撞同一个账号）。 */
-  private isAccountOwnedByMain(platform: string, accountId: string): boolean {
-    if (accountId === this.currentMainAccount(platform)) return true;
-    return getAccountRole(platform, accountId) === 'main';
-  }
+  
 
   /**
    * 为辅助通道挑选「与主通道**不同账号**」的凭证。
@@ -338,89 +402,12 @@ export class ModelRouter {
    *   避免每分钟刷一条「未启用」。
    */
   private setupAuxChannels(verbose = false): void {
-    for (const platform of ModelRouter.AUX_CHANNEL_PLATFORMS) {
-      const provider = this.providers.get(platform);
-      if (!provider) continue;
-
-      const mainAccount = provider.getAccountId() || 'default';
-      const mainAuth = loadAuth(platform, { accountId: mainAccount });
-      const mainIdentity = ModelRouter.identityOf(mainAuth);
-      const mainFp = ModelRouter.cookieFingerprintOf(mainAuth);
-
-      let accounts: string[];
-      try {
-        accounts = listAccounts(platform);
-      } catch (error) {
-        logger.warn(`[aux] 列出 ${platform} 账号失败: ${String(error)}`);
-        continue;
-      }
-
-      for (const acc of accounts) {
-        if (acc === mainAccount) continue;
-
-        // 主通道被限流后会**换账号**：换过去之后那个账号就成了主账号。
-        // 这里必须按「当前角色」过滤，不能只看 mainAccount：
-        //   - 角色是 main → 主通道在用，辅助不能碰；
-        //   - 正在被主通道干活（busy）→ 更不能用；
-        //   - 在冷却中（刚被限流）→ 辅助用了也会被拒。
-        if (this.isAccountOwnedByMain(platform, acc)) continue;
-        if (isAccountBusy(platform, acc)) {
-          logger.info(`[aux] 账号 ${acc} 正被主通道使用，跳过`);
-          continue;
-        }
-        if (!isAccountAvailable(platform, acc)) {
-          const info = accountCooldownInfo(platform, acc);
-          logger.info(
-            `[aux] 账号 ${acc} 不可用（` +
-              `${info.remainingSeconds > 0 ? `冷却剩余 ${info.remainingSeconds.toFixed(0)}s` : '熔断中'}），跳过`,
-          );
-          continue;
-        }
-
-        const auth = loadAuth(platform, { accountId: acc });
-        if (!auth?.cookies?.length) continue;
-
-        const identity = ModelRouter.identityOf(auth);
-        if (mainIdentity && identity && identity === mainIdentity) {
-          // 同一账号换个文件名：并行会立刻触发「请等待其他对话生成完毕」
-          logger.warn(
-            `[aux] 账号 ${acc} 与主账号身份相同（${identity}），不能用于并行辅助通道，跳过`,
-          );
-          continue;
-        }
-        if (mainFp && ModelRouter.cookieFingerprintOf(auth) === mainFp) {
-          logger.warn(
-            `[aux] 账号 ${acc} 的 Cookie 与主账号**完全相同**（同一个登录会话），` +
-              '不能用于并行辅助通道，跳过',
-          );
-          continue;
-        }
-
-        const factory = PROVIDER_FACTORIES[platform];
-        if (!factory) continue;
-
-        let auxProvider: BaseProvider;
-        try {
-          auxProvider = factory(acc, `${platform}:${acc}`);
-        } catch (error) {
-          logger.warn(`[aux] 创建 ${platform}/${acc} 辅助通道失败: ${String(error)}`);
-          continue;
-        }
-
-        this.auxProviders.set(platform, auxProvider);
-        // 登记角色：主通道换号时靠它避开这个账号
-        setAccountRole(platform, acc, 'aux');
-        logger.info(
-          `[aux] 辅助通道已启用: ${platform}/${acc}` +
-            `（身份 ${identity || '未知'}，主账号 ${mainAccount}/` +
-            `${mainIdentity || '未知'} → 与主通道不同账号，可并行）`,
-        );
-        break;
-      }
-    }
-
-    if (this.auxProviders.size === 0 && verbose) {
-      logger.info('[aux] 未启用辅助通道（同平台只有一个账号）→ 辅助任务与主对话串行');
+    /* ⚠️ 2026-12-01：账号池已经给**每个账号**建了独立实例（`channelKey`），
+     * 辅助通道直接从「其它平台的池」里挑（见 getAuxCandidates）。
+     * 这里不再创建「同平台第二账号」的通道 —— 那会让同一个账号出现两个浏览器会话，
+     * 既是风控高危形态，也会和池里的实例抢同一个页面。 */
+    if (verbose) {
+      logger.info('[aux] 辅助通道改为「其它平台的账号池」，不再启用同平台第二账号');
     }
   }
 
@@ -442,78 +429,27 @@ export class ModelRouter {
    * @returns 三元组列表；空列表表示没有独立通道可用，调用方应回落主候选。
    */
   getAuxCandidates(mainPlatform?: string): MixCandidate[] {
-    const now = Date.now() / 1000;
-    /* ⚠️ 2026-10-16 改：原来写死 `AUX_CHANNEL_PLATFORMS[0]`（chatglm）——
-     * 主通道是 deepseek 且用户登录了两个 deepseek 账号时，辅助通道**永远不会**用同平台
-     * 的第二个账号（会去 chatglm 找，找不到就串行）。现在改为「**主通道所在平台优先**」：
-     * 同平台没有副账号时才退到其它已启用辅助通道的平台（用户要求）。 */
     const preferred = mainPlatform ?? this.lastMainPlatform ?? undefined;
-    const order = auxPlatformOrder(preferred, ModelRouter.AUX_CHANNEL_PLATFORMS);
+    /* ⚠️ 2026-12-01 重构：辅助通道改为**从其它平台的账号池里挑**。
+     *
+     * 规则（用户要求）：
+     * - **绝不用与主通道相同的平台**：同一平台两个账号并行 = 同一人多会话同时在线，
+     *   是风控最容易判定为「自动化 / 共享账号」的形态（deepseek 封号即此类）；
+     * - 直接用账号池里已有的 provider 实例（各自的 `channelKey` 独立上下文），
+     *   **不再额外创建**「同平台第二账号」的通道 —— 那会变成同一账号两个浏览器会话。
+     *
+     * 没有候选时返回空列表，调用方自然回落到主通道（与主对话串行，功能不退化）。 */
     const candidates: MixCandidate[] = [];
-
-    for (const platform of order) {
-
-    if (!this.auxProviders.has(platform)) {
-      // 惰性重扫：用户刚登录完第二个账号时**不需要重启服务**
-      // （每 30s 最多重扫一次，成本只是读几个 json 文件）
-      if (now - this.auxLastScan > ModelRouter.AUX_RESCAN_INTERVAL) {
-        this.auxLastScan = now;
-        try {
-          this.setupAuxChannels(false);
-        } catch (error) {
-          logger.warn(`[aux] 重扫辅助通道失败: ${String(error)}`);
-        }
-      }
-    } else {
-      // 已有通道：每次使用前做一次廉价校验，以下几种情况必须**撤销**通道
-      // （辅助任务回落主通道串行执行，功能不退化，只是慢）：
-      //   1) 凭证文件消失 / 没有 Cookie；
-      //   2) **账号已被主通道接管** —— 主通道被限流后会换到这个账号，
-      //      两边同时用同一个账号会立刻触发「请等待其他对话生成完毕」；
-      //   3) 账号正在冷却（刚被限流），用了也只会被拒。
-      const provider = this.auxProviders.get(platform);
-      const acc = provider?.getAccountId();
-      let revoke: string | null = null;
-
-      try {
-        const auth = acc ? loadAuth(platform, { accountId: acc }) : null;
-        if (!acc) {
-          revoke = '账号未知';
-        } else if (this.isAccountOwnedByMain(platform, acc)) {
-          revoke = '该账号已被主通道接管（主通道被限流后切到了这里）';
-        } else if (!isAccountAvailable(platform, acc)) {
-          const info = accountCooldownInfo(platform, acc);
-          revoke =
-            info.remainingSeconds > 0
-              ? `该账号在冷却中（剩余 ${info.remainingSeconds.toFixed(0)}s）`
-              : '该账号已熔断（连续失败）';
-        } else if (!auth?.cookies?.length) {
-          revoke = '凭证不可用（文件缺失或无 Cookie）';
-        }
-      } catch {
-        // 校验失败不影响主流程（保守起见不撤销）
-      }
-
-      if (revoke) {
-        logger.warn(`[aux] 撤销辅助通道 ${platform}/${acc}：${revoke} → 辅助任务回落主通道`);
-        clearAccountRole(platform, acc ?? '', 'aux');
-        this.auxProviders.delete(platform);
+    for (const platform of PLATFORM_MODEL_NAMES) {
+      if (platform === preferred) continue;
+      const pool = this.pools.get(platform) ?? [];
+      for (const provider of pool) {
+        const acc = provider.getAccountId();
+        if (!isAccountAvailable(platform, acc)) continue;
+        if (isAccountBusy(platform, acc)) continue;
+        candidates.push([platform, provider, pool.length]);
       }
     }
-
-      const provider = this.auxProviders.get(platform);
-      if (provider) {
-        if (preferred && platform !== preferred) {
-          logger.info(`[aux] 同平台（${preferred}）没有可用副账号 → 改用 ${platform} 的辅助通道`);
-        }
-        /* ⚠️ 2026-10-18 改：**收集全部候选**而不是取第一个 ——
-         * 用户要求「辅助通道失败优先用其他同平台模型，然后找不同平台，最后回落主通道」。
-         * 顺序由 `auxPlatformOrder` 保证：主通道平台在前，其余按声明顺序。
-         * 失败逐级回落由 `streamWithFailover` 负责（它拿到的就是这个有序列表）。 */
-        candidates.push([platform, provider, 1]);
-      }
-    }
-
     return candidates;
   }
 
@@ -539,7 +475,14 @@ export class ModelRouter {
       const auxAccount = this.auxProviders.get(platform)?.getAccountId();
       const mainAccount = this.providers.get(platform)?.getAccountId() || 'default';
 
-      out[platform] = accounts.map((acc) => {
+      /* 按**实例槽位**排序并标号（1、2、3…）：同号账号共用同一个槽位。 */
+      const ordered = ModelRouter.orderedAccounts(platform);
+      const slotOf = new Map(ordered.map((id, index) => [id, index + 1]));
+      const sorted = [...accounts].sort(
+        (a, b) => (slotOf.get(a) ?? 999) - (slotOf.get(b) ?? 999),
+      );
+
+      out[platform] = sorted.map((acc) => {
         const auth = loadAuth(platform, { accountId: acc }) ?? {};
         const info = auth.account_info ?? {};
         const roles: string[] = [];
@@ -549,6 +492,7 @@ export class ModelRouter {
         const cooldown = accountCooldownInfo(platform, acc);
 
         return {
+          slot: slotOf.get(acc) ?? 0,
           account_id: acc,
           identity: String(info.label ?? '') || String(info.identifier ?? ''),
           cookies: auth.cookies?.length ?? 0,
@@ -613,14 +557,18 @@ export class ModelRouter {
       accounts = [];
     }
 
+    const pool = this.pools.get(platform) ?? [];
     for (const acc of accounts) {
       if (!acc || acc === currentAcc) continue;
 
-      let candidate: BaseProvider;
-      try {
-        candidate = factory(acc);
-      } catch {
-        continue;
+      let candidate: BaseProvider | undefined = pool.find((p) => p.getAccountId() === acc);
+      if (!candidate) {
+        try {
+          // 池里没有（极少见）→ 现建一个，仍然走独立上下文
+          candidate = factory(acc, `${platform}:${acc}`);
+        } catch {
+          continue;
+        }
       }
 
       let ok = false;
@@ -674,28 +622,42 @@ export class ModelRouter {
         throw new ModelNotFoundError(model);
       }
 
-      // 检查登录状态。注意 `checkLoginStatus()` 失败只作为**错误**抛出，
-      // 不参与 mix 候选排序（见 getMixCandidates 的说明）。
-      let usable = false;
-      try {
-        usable = await provider.checkLoginStatus();
-      } catch (error) {
-        // 探测本身抛错 ≠ 账号不可用：按「不知道」放行（避免一次网络抖动就整平台 503）
-        logger.warn(`检查 ${model} 登录状态失败: ${String(error)}`);
-        usable = true;
+      /* 从**账号池**里挑一个「不忙且可用」的实例：
+       * - 不忙 → 两个账号可以真正并行（各自独立 context，互不抢页面）；
+       * - 可用 → 跳过冷却 / 登录失效的账号；
+       * - 都不可用 → 走下面的兜底与明确报错。
+       * 注意 `checkLoginStatus()` 失败只作为**错误**抛出，不参与 mix 候选排序。 */
+      const pool = this.pools.get(model) ?? [provider];
+      const free = pickAvailableFromPool(
+        pool,
+        (acc) => isAccountBusy(model, acc),
+        (acc) => isAccountAvailable(model, acc),
+      );
+      for (const candidate of free) {
+        const acc = candidate.getAccountId();
+
+        let ok = false;
+        try {
+          ok = await candidate.checkLoginStatus();
+        } catch (error) {
+          // 探测本身抛错 ≠ 账号不可用：按「不知道」放行（避免一次抖动就整平台 503）
+          logger.warn(`检查 ${model}/${acc} 登录状态失败: ${String(error)}`);
+          ok = true;
+        }
+        if (!ok) continue;
+
+        if (candidate !== provider) {
+          logger.info(`[slot] ${model} 本次使用账号 ${acc}（池内 ${pool.length} 个实例）`);
+          this.providers.set(model, candidate);
+        }
+        return candidate;
       }
 
-      if (!usable) {
-        /* ⚠️ 用户规则（2026-10-17）：「用户指定模型类型时，如果该平台没有一个连接成功的，
-         * 则返回错误提醒并停止对话」—— 指定平台时**不跨平台**，但**同平台换账号**必须做：
-         * 主账号会话失效（deepseek 的 40003）不代表别的账号也不行
-         * （2026-11-30 事故：刚重登的账号可用，服务却随机挑中了另一个已失效的账号 → 整平台 503）。 */
-        const switched = await this.switchToUsableAccount(model, provider);
-        if (switched) return switched;
-        throw new PlatformUnavailableError(model, ModelRouter.unavailableMessage(model));
-      }
-
-      return provider;
+      /* 池里全不可用 → 兜底再试一次换号；仍不行就明确报错
+       * （指定平台时不跨平台，但**同平台换账号**必须做）。 */
+      const switched = await this.switchToUsableAccount(model, provider);
+      if (switched) return switched;
+      throw new PlatformUnavailableError(model, ModelRouter.unavailableMessage(model));
     }
 
     const providerName = this.modelToProvider.get(model);

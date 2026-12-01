@@ -315,8 +315,13 @@ describe('parseAndRecoverToolCalls：模型调了客户端没有的工具', () =
 
     /* 主轮 SSE：`text` 为空、`think` 里有它想做的事 —— provider 侧因为「有思考材料」
      * 按设计**不报错**，于是文本=0、工具调用=0，客户端只会看到一句空响应说明。
-     * 材料明明在手（思考里就有它要做的事），必须用它驱动恢复轮。 */
-    setLastRawSse({ text: '', think: '我需要：1. 用 list_dir 查看项目结构；2. 清理无用脚本。' });
+     * 材料明明在手（思考里就有它要做的事），必须用它驱动恢复轮。
+     * ⚠️ 2026-12-01：SSE 快照改为随分片传递（参数 `sse`），不再读模块级全局。 */
+    const sse = {
+      text: '',
+      think: '我需要：1. 用 list_dir 查看项目结构；2. 清理无用脚本。',
+      toolCalls: [],
+    };
 
     try {
       const outcome = await parseAndRecoverToolCalls({
@@ -328,6 +333,7 @@ describe('parseAndRecoverToolCalls：模型调了客户端没有的工具', () =
         modelRouter: router,
         historyDb: {} as unknown as HistoryDB,
         toolMaps: createToolMaps(TOOLS),
+        sse,
         options: { fixPaths: false, validateSearchReplace: false },
       });
 

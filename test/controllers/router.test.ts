@@ -7,7 +7,12 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { ModelRouter, auxPlatformOrder, getModelRouter } from '../../src/controllers/router.js';
+import {
+  ModelRouter,
+  auxPlatformOrder,
+  getModelRouter,
+  pickAvailableFromPool,
+} from '../../src/controllers/router.js';
 import { PLATFORM_MODEL_NAMES } from '../../src/controllers/router.js';
 
 describe('auxPlatformOrder', () => {
@@ -74,5 +79,41 @@ describe('provider 注册覆盖所有已实现平台', () => {
     // 与上一组同一事实来源的另一种表述：运行时不会打「没有工厂，跳过」那句 warn
     const router = new ModelRouter();
     expect(router.getAllProviders().size).toBe(PLATFORM_MODEL_NAMES.length);
+  });
+});
+
+describe('pickAvailableFromPool —— 多实例并行的核心语义', () => {
+  const fake = (id: string) => ({ getAccountId: () => id });
+
+  it('跳过忙碌实例：并发请求自然落到另一个实例', () => {
+    const pool = [fake('a'), fake('b')];
+    const busy = new Set(['a']);
+    expect(
+      pickAvailableFromPool(pool, (acc) => busy.has(acc), () => true).map((p) => p.getAccountId()),
+    ).toEqual(['b']);
+  });
+
+  it('跳过冷却/熔断的实例', () => {
+    const pool = [fake('a'), fake('b'), fake('c')];
+    const cooling = new Set(['b']);
+    expect(
+      pickAvailableFromPool(pool, () => false, (acc) => !cooling.has(acc)).map((p) =>
+        p.getAccountId(),
+      ),
+    ).toEqual(['a', 'c']);
+  });
+
+  it('全忙 → 空列表（调用方回落串行/排队）', () => {
+    const pool = [fake('a'), fake('b')];
+    expect(pickAvailableFromPool(pool, () => true, () => true)).toEqual([]);
+  });
+
+  it('保持池内顺序（slot 1 优先）', () => {
+    const pool = [fake('1'), fake('2'), fake('3')];
+    expect(pickAvailableFromPool(pool, () => false, () => true).map((p) => p.getAccountId())).toEqual([
+      '1',
+      '2',
+      '3',
+    ]);
   });
 });

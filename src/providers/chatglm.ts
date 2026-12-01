@@ -79,13 +79,12 @@ import {
 } from './chatglm-dom.js';
 import { EXTRACT_RESPONSE_JS, FORCED_EXTRACT_JS } from './chatglm-dom-extract.js';
 import {
+  type SseSnapshot,
   countPlatformToolCalls,
   extractSseAll,
-  getLastRawSse,
   isBrowserConnectionError,
   logSseSummary,
   safeIncremental,
-  setLastRawSse,
 } from './chatglm-sse.js';
 
 /** 平台名（也用作账号状态的命名空间）。 */
@@ -794,6 +793,9 @@ export class ChatGLMBrowserProvider extends BaseProvider {
     let platformToolStats: Record<string, number> = {};
     /** 上一轮见到的「平台工具调用次数」，用于判断它是否**仍在增长**（真的还在刷）。 */
     let lastPlatformToolCount = 0;
+    /* 本轮 SSE 快照：随分片带给路由层（`metadata.sse`），**不写模块级全局** ——
+     * 多实例并行时全局会串台（2026-12-01）。 */
+    let sseSnapshot: SseSnapshot | null = null;
 
     const startTime = Date.now();
     let lastActivity = Date.now();
@@ -1046,20 +1048,23 @@ export class ChatGLMBrowserProvider extends BaseProvider {
         const sseRawEnd = await this.readSseCapture();
         if (sseRawEnd) {
           const r = extractSseAll(sseRawEnd);
-          if (this.ownsGlobals) {
-            setLastRawSse({ text: r.answer, think: r.think, toolCalls: [] });
-          }
+          sseSnapshot = { text: r.answer, think: r.think, toolCalls: [] };
           if (Object.keys(r.platformTools).length > 0) platformToolStats = r.platformTools;
           logSseSummary(sseRawEnd, r);
 
           // ⚠️ 辅助通道不落盘：否则并行的压缩会覆盖掉主轮报文。
           if (this.ownsGlobals) this.dumpSseSample(sseRawEnd);
         } else {
-          if (this.ownsGlobals) setLastRawSse({ text: '', think: '', toolCalls: [] });
           logger.warn('[chatglm] SSE 原始流捕获为空（未 hook 到或接口非流式）');
         }
       } catch (error) {
         logger.debug(`[chatglm] 读取 SSE 捕获失败: ${String(error)}`);
+      }
+
+      /* 把 SSE 快照**随流**交给路由层（有内容才发，避免多一个空分片）。
+       * 路由层的工具解析/恢复轮只认这条流的数据。 */
+      if (sseSnapshot && (sseSnapshot.text || sseSnapshot.think)) {
+        yield { metadata: { sse: sseSnapshot } };
       }
 
       /* ---------------- 兜底：整轮零产出时强制再取一次 DOM 正文 ---------------- */
@@ -1122,7 +1127,7 @@ export class ChatGLMBrowserProvider extends BaseProvider {
             .sort(([a], [b]) => (a < b ? -1 : 1))
             .map(([k, v]) => `${k}×${v}`)
             .join(', ') || '无';
-        const thinkMaterial = (this.ownsGlobals ? getLastRawSse().think : sseCache.think).trim();
+        const thinkMaterial = (sseSnapshot?.think || sseCache.think).trim();
 
         logger.warn(
           `[chatglm] 整轮零产出（无正文、无工具调用），` +

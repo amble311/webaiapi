@@ -192,9 +192,11 @@ async function fetchJson(path: string, timeoutMs = 8000): Promise<Record<string,
 /** `status` / `accounts`：格式化账号与辅助通道视图。 */
 function renderAccounts(payload: Record<string, unknown>): string[] {
   const lines: string[] = [];
-  const accounts = (payload['accounts'] ?? {}) as Record<
+  const accounts = (payload['accounts'] ?? {}) as     Record<
     string,
     Array<{
+      /** 实例槽位号（1、2、3…）。 */
+      slot?: number;
       account_id: string;
       identity: string;
       cookies: number;
@@ -219,8 +221,9 @@ function renderAccounts(payload: Record<string, unknown>): string[] {
   for (const platform of platforms) {
     lines.push(`【${platform}】`);
     for (const acc of accounts[platform] ?? []) {
+      const slot = typeof acc.slot === 'number' && acc.slot > 0 ? `#${acc.slot} ` : '';
       const parts = [
-        `  ${acc.account_id}`,
+        `  ${slot}${acc.account_id}`,
         `身份=${acc.identity || '(未知)'}`,
         `Cookie=${acc.cookies}`,
         `角色=${acc.roles.join('+')}`,
@@ -249,7 +252,7 @@ function renderAccounts(payload: Record<string, unknown>): string[] {
     aux['enabled']
       ? `辅助通道: 已启用（${String(aux['platform'])}/${String(aux['account_id'])}，` +
           `身份 ${String(aux['identity'] || '未知')}）→ 压缩/转换可与主对话并行`
-      : '辅助通道: 未启用（同平台只有一个账号）→ 辅助任务与主对话串行',
+      : '辅助通道: 未启用（没有其它平台的可用实例）→ 辅助任务与主对话串行',
   );
 
   return lines;

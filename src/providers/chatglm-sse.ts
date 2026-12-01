@@ -36,6 +36,40 @@ export interface LastRawSse {
 
 const lastRawSse: LastRawSse = { text: '', think: '', toolCalls: [] };
 
+/**
+ * 随**分片**传递的 SSE 快照（`ChatResponse.metadata.sse`）。
+ *
+ * ⚠️ 2026-12-01 起用它是**唯一正确**的方式：模块级全局在多实例并行时会串台
+ * （A 的工具解析读到 B 的报文）。provider 每发一个分片就带上当前的累计快照，
+ * 路由层只认「自己这条流」里的数据。
+ *
+ * 语义：`text` / `think` 都是**累计值**（取到新的就整体替换，不要拼接）。
+ */
+export interface SseSnapshot {
+  text: string;
+  think: string;
+  toolCalls: unknown[];
+}
+
+/** 从分片元数据里取 SSE 快照（没有则返回 null）。 */
+export function sseSnapshotFromMetadata(
+  metadata?: Record<string, unknown>,
+): SseSnapshot | null {
+  const raw = metadata?.['sse'];
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  return {
+    text: typeof rec['text'] === 'string' ? rec['text'] : '',
+    think: typeof rec['think'] === 'string' ? rec['think'] : '',
+    toolCalls: Array.isArray(rec['toolCalls']) ? rec['toolCalls'] : [],
+  };
+}
+
+/** 空的 SSE 快照（没有捕获到 SSE 的平台用）。 */
+export function emptySseSnapshot(): SseSnapshot {
+  return { text: '', think: '', toolCalls: [] };
+}
+
 /** 登记主轮 SSE 结果（仅主通道调用）。 */
 export function setLastRawSse(patch: Partial<LastRawSse>): void {
   if (patch.text !== undefined) lastRawSse.text = patch.text;

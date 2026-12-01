@@ -640,7 +640,19 @@ export class AuthCapture {
         `正在打开 ${platformName} 登录页，浏览器里会显示操作引导` +
           `（登录成功后**自动继续**，不需要回终端按回车；最多等 ${this.captureTimeout}s）`,
       );
+      /* ⚠️ 登录前先切到**干净登录态**（2026-12-01 用户实测：登录与运行共用同一个档案后，
+       * 再加第二个账号时，浏览器里已经是第一个账号 → 页面直接显示「已登录」，
+       * 自动检测会把它当成「登录完成」，等于永远登不了第二个人）。
+       * 只清**本平台域名**的 cookie 与当前站点 storage，不影响其它平台。 */
+      await this.clearPlatformSession();
+
       await this.page.goto(loginUrl, { waitUntil: 'domcontentloaded' });
+
+      /* deepseek 的 token 在 localStorage（别的平台也有各自的本地态）——
+       * 导航后再清一次并重载，保证登录页是**未登录**状态。 */
+      await this.clearPageStorage();
+      await this.page.reload({ waitUntil: 'domcontentloaded' });
+
       await this.applyLoginHint(loginHintContent({ ...waitOptions, elapsedSeconds: 0 }));
 
       const reason = await this.waitForLogin({ ...waitOptions, loginUrl });
@@ -758,6 +770,59 @@ export class AuthCapture {
     } catch (error) {
       logger.debug(`探测已保存凭证失败: ${String(error)}`);
       return false;
+    }
+  }
+
+  /**
+   * 清掉**当前平台域名**的 cookie，把浏览器切回「未登录」。
+   *
+   * 登录与运行共用同一个持久化档案，档案里通常已经登录着本平台的另一个账号；
+   * 不清就会「打开登录页 = 已登录」，永远加不了第二个账号，还可能把旧账号重复保存一遍。
+   * 只删本平台域名（`platformCookieDomains`）的 cookie，其它平台原样保留。
+   */
+  private async clearPlatformSession(): Promise<void> {
+    if (!this.context) return;
+    try {
+      const cookies = await this.context.cookies();
+      const doomed = filterCookiesForPlatform(cookies, this.platform);
+      for (const cookie of doomed) {
+        await this.context
+          .clearCookies({
+            name: cookie.name,
+            domain: cookie.domain,
+            path: cookie.path,
+          })
+          .catch(() => undefined);
+      }
+      if (doomed.length > 0) {
+        logger.info(
+          `已清除 ${this.platform} 的 ${doomed.length} 个旧 cookie（切到未登录状态，便于登录另一个账号）`,
+        );
+      }
+    } catch (error) {
+      logger.debug(`清除 ${this.platform} cookie 失败（继续登录流程）: ${String(error)}`);
+    }
+  }
+
+  /**
+   * 清掉当前页面的 `localStorage` / `sessionStorage`。
+   *
+   * deepseek 的网页 token 就存在 `localStorage.userToken` —— 只清 cookie 不够，
+   * 本地还留着的旧 token 会让页面保持「半登录」状态。
+   */
+  private async clearPageStorage(): Promise<void> {
+    if (!this.page) return;
+    try {
+      await this.page.evaluate(() => {
+        try {
+          localStorage.clear();
+        } catch (e) {}
+        try {
+          sessionStorage.clear();
+        } catch (e) {}
+      });
+    } catch {
+      // 页面可能还没 ready，忽略（cookie 已经清了，影响有限）
     }
   }
 

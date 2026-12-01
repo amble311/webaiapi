@@ -44,7 +44,11 @@ import {
 import { logger } from '../log/logger.js';
 import { logError } from '../log/error-log.js';
 import { RequestMetrics } from '../log/request-metrics.js';
-import { getLastRawSse } from '../providers/chatglm-sse.js';
+import {
+  type SseSnapshot,
+  emptySseSnapshot,
+  sseSnapshotFromMetadata,
+} from '../providers/chatglm-sse.js';
 import type { ChatRequest } from '../providers/base.js';
 import {
   buildToolTailReminder,
@@ -757,6 +761,13 @@ export async function parseAndRecoverToolCalls(params: {
   historyDb: ReturnType<typeof getHistoryDb>;
   /** 本请求的工具映射表（按请求创建，避免并发请求互相串扰）。 */
   toolMaps: ToolMaps;
+  /**
+   * 本轮 SSE 快照（`text` / `think` / `toolCalls`）。
+   *
+   * ⚠️ 必须由调用方从**本条流**的分片里收集（`ChatResponse.metadata.sse`），
+   * 不能读模块级全局 —— 多实例并行时全局会被别的请求覆盖。
+   */
+  sse?: SseSnapshot;
   options: ParseOptions;
 }): Promise<ParseOutcome> {
   const {
@@ -770,6 +781,8 @@ export async function parseAndRecoverToolCalls(params: {
     toolMaps,
     options,
   } = params;
+  // 没有 SSE 的平台（chatgpt）用空快照 —— 后续逻辑本来就有 DOM/fullResponse 兜底
+  const sse = params.sse ?? emptySseSnapshot();
 
   const { request: rawRequest, deadlineTs, workspacePath, knownFilePaths, lastMessage } = prepared;
   const tools = (rawRequest.tools ?? []) as ToolDefinition[];
@@ -815,7 +828,7 @@ export async function parseAndRecoverToolCalls(params: {
   );
 
   if (isDomCorrupted && currentPlatform && currentPlatform.includes('chatglm')) {
-    const rawSse = getLastRawSse();
+    const rawSse = sse;
 
     // 策略 1：直接使用 SSE 中的 tool_calls 数据
     const rawToolCalls = (rawSse.toolCalls ?? []) as unknown as RawSseToolCall[];
@@ -1095,7 +1108,9 @@ export async function parseAndRecoverToolCalls(params: {
   /* `status`。原生模型的做法是：没有工具调用 = 本轮结束（stop）。          */
   /* 详见 docs/native-parity.md「取舍与代价」。                            */
   /* ==================================================================== */
-  const recoveryMaterial = stripPlatformToolNoise(buildReparseInput(source, fullResponse));
+  const recoveryMaterial = stripPlatformToolNoise(
+    buildReparseInput(source, fullResponse, sse.think),
+  );
   const isUnfinished = looksUnfinishedAnswer(parsedText);
   const unavailableClaim = findToolUnavailableClaim(parsedText);
   /* ★ 2026-10-16：**完全没有正文**（`parsedText` 为空）但有材料（思考/SSE 材料）时也要救。
@@ -1439,6 +1454,9 @@ export async function* streamChatCompletion(
   let parsedToolCalls: ToolCallPayload[] = [];
   let parseSource = '';
   let parseFromSse = false;
+  /* 本条流自己的 SSE 快照：从分片 `metadata.sse` 里收集（累值语义，直接覆盖）。
+   * ⚠️ 不能读模块级全局 —— 多实例并行时会被别的请求覆盖（2026-12-01）。 */
+  let sse = emptySseSnapshot();
   const startTime = Date.now();
 
   logRoundStart(requestId, 1, extractUserQuestion(rawRequest.messages as unknown as ChatMessage[]));
@@ -1463,6 +1481,8 @@ export async function* streamChatCompletion(
     )) {
       currentPlatform = platform;
       fullResponse += chunk.content ?? '';
+      const snapshot = sseSnapshotFromMetadata(chunk.metadata);
+      if (snapshot) sse = snapshot;
     }
 
     if (hasTools) {
@@ -1472,7 +1492,7 @@ export async function* streamChatCompletion(
       //    于是错误地选用了思考文本。
       parseSource = fullResponse;
       parseFromSse = false;
-      const sseText = getLastRawSse().text;
+      const sseText = sse.text;
       if (sseText) {
         parseSource = sseText;
         parseFromSse = true;
@@ -1491,6 +1511,7 @@ export async function* streamChatCompletion(
         modelRouter,
         historyDb,
         toolMaps,
+        sse,
         options: { fixPaths: true, validateSearchReplace: true },
       });
       parsedText = outcome.parsedText;
@@ -1736,6 +1757,7 @@ export async function nonStreamChatCompletion(
     logRoundStart(requestId, 1, extractUserQuestion(rawRequest.messages as unknown as ChatMessage[]));
 
     let fullResponse = '';
+    let sse = emptySseSnapshot();
     logger.info(`[${requestId}] 开始调用 _stream_with_failover (非流式), model=${model}`);
 
     for await (const [chunk, platform] of streamWithFailover(
@@ -1748,6 +1770,8 @@ export async function nonStreamChatCompletion(
     )) {
       currentPlatform = platform;
       fullResponse += chunk.content ?? '';
+      const snapshot = sseSnapshotFromMetadata(chunk.metadata);
+      if (snapshot) sse = snapshot;
     }
 
     logger.info(`[${requestId}] _stream_with_failover 结束，full_response_len=${fullResponse.length}`);
@@ -1780,7 +1804,7 @@ export async function nonStreamChatCompletion(
     // 解析源：优先 SSE 保真文本
     let parseSource = fullResponse;
     let parseFromSse = false;
-    const sseText = getLastRawSse().text;
+    const sseText = sse.text;
     if (sseText) {
       parseSource = sseText;
       parseFromSse = true;
@@ -1799,6 +1823,7 @@ export async function nonStreamChatCompletion(
       modelRouter,
       historyDb,
       toolMaps,
+      sse,
       options: { fixPaths: false, validateSearchReplace: false },
     });
 

@@ -126,6 +126,15 @@ export interface Settings {
   browserHumanize: boolean;
 
   /**
+   * **实例槽位**（slot ≥2）的存储状态目录。
+   *
+   * `#1` 用主档案（持久化 profile）；`#2`、`#3`… 是独立 context，
+   * 它们的 cookie / localStorage 通过 `context.storageState()` 落在这里，
+   * 重启后恢复 —— 否则每次重启都是「新会话」，登录态全丢。
+   */
+  browserSlotStateDir: string;
+
+  /**
    * 连**用户已安装的 Chrome** 做登录（CDP 端点，如 `http://127.0.0.1:9222`）。
    *
    * 给了就直接用它现有的 profile（里面已有 Google/各平台登录态），**完全不用重登**。
@@ -206,6 +215,7 @@ const ENV_KEYS: Record<string, keyof Settings> = {
   BROWSER_PROFILE_DIR: 'browserProfileDir',
   BROWSER_RUNTIME_PROFILE_DIR: 'browserRuntimeProfileDir',
   BROWSER_HUMANIZE: 'browserHumanize',
+  BROWSER_SLOT_STATE_DIR: 'browserSlotStateDir',
   BROWSER_CDP_ENDPOINT: 'browserCdpEndpoint',
   API_KEYS: 'apiKeys',
   API_KEY_REQUIRED: 'apiKeyRequired',
@@ -270,6 +280,7 @@ const DEFAULTS: Settings = {
   // 运行期直接沿用 —— 否则「登录看到的」和「跑任务用的」是两台不同设备。
   browserRuntimeProfileDir: '~/.ai-api/browser/profile',
   browserHumanize: true,
+  browserSlotStateDir: '~/.ai-api/slots',
   browserCdpEndpoint: '',
   apiKeys: '',
   apiKeyRequired: false,

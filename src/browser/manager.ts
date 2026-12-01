@@ -24,8 +24,8 @@
  *   但「挑哪个账号」的业务决策留在 provider 与 router 里。
  */
 import { execFileSync } from 'node:child_process';
-import { writeFileSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, writeFileSync, mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 import type { Browser, BrowserContext, Page } from 'playwright';
 
@@ -629,7 +629,11 @@ export async function getChannelPage(
 
   try {
     const shared = await getBrowser();
-    const ctx = await shared.browser.newContext();
+    /* 恢复上次的 cookie / localStorage（没有就开一个干净的）—— 否则每次重启
+     * 每个账号都是「新设备」，登录态只能靠注入的旧凭证。 */
+    const statePath = channelStatePath(channelKey);
+    const hasState = Boolean(statePath) && existsSync(statePath);
+    const ctx = await shared.browser.newContext(hasState ? { storageState: statePath } : {});
 
     // 注入脚本必须在导航**之前** addInitScript
     try {
@@ -652,7 +656,8 @@ export async function getChannelPage(
     channelContexts.set(channelKey, ctx);
     channelPages.set(channelKey, newPage);
     logger.info(
-      `辅助通道页面已创建: ${channelKey}（账号 ${accountId}，独立 context，${cookies.length} 个 Cookie）`,
+      `辅助通道页面已创建: ${channelKey}（账号 ${accountId}，独立 context，${cookies.length} 个 Cookie` +
+        `${hasState ? '，已恢复上次状态' : ''}）`,
     );
     return newPage;
   } catch (error) {
@@ -1056,6 +1061,53 @@ export function getPage(): Page {
 /** 当前共享页面（可能为 null，不抛异常）。 */
 export function peekPage(): Page | null {
   return page;
+}
+
+/* ------------------------------------------------------------------ */
+/* 实例槽位（每个账号一个独立 context）的状态持久化                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 槽位状态文件路径（`channelKey` → 文件名）。
+ *
+ * `channelKey` 形如 `deepseek:180-18`，直接当文件名不安全（含 `:`），
+ * 这里把非 `[A-Za-z0-9._-]` 一律替换成 `_`。
+ */
+export function channelStatePath(channelKey: string): string {
+  const dir = settings.browserSlotStateDir ? expandHome(settings.browserSlotStateDir) : '';
+  if (!dir) return '';
+  const safe = channelKey.replace(/[^A-Za-z0-9._-]/g, '_');
+  return join(dir, `${safe}.json`);
+}
+
+/**
+ * 把所有**槽位 context**（`channelKey` 实例）的 cookie + localStorage 落盘。
+ *
+ * 何时调用：服务退出前（`shutdown`）+ 周期 flush。不落盘的话，
+ * 重启后 #2/#3 会变成「新设备新会话」，等于每次重启都在换号。
+ */
+export async function flushChannelStates(): Promise<void> {
+  if (channelContexts.size === 0) return;
+  const dir = settings.browserSlotStateDir ? expandHome(settings.browserSlotStateDir) : '';
+  if (!dir) return;
+
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    logger.debug(`创建槽位状态目录失败: ${String(error)}`);
+    return;
+  }
+
+  for (const [key, ctx] of channelContexts) {
+    const target = channelStatePath(key);
+    if (!target) continue;
+    try {
+      if (ctx.pages().length === 0) continue;
+      await ctx.storageState({ path: target });
+    } catch (error) {
+      logger.debug(`槽位 ${key} 状态落盘失败（可忽略）: ${String(error)}`);
+    }
+  }
 }
 
 /** 导航到指定 URL（主导航一律等 `networkidle`，见 hard-constraints）。 */

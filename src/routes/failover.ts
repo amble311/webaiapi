@@ -19,7 +19,7 @@
 import { notifyPlatformUsed } from '../server/session-refresh.js';
 import { noteAccountUsed } from '../browser/manager.js';
 import type { BaseProvider } from '../providers/base.js';
-import { getLastRawSse } from '../providers/chatglm-sse.js';
+
 import type { ChatRequest, ChatResponse } from '../providers/base.js';
 import type { HistoryDB } from '../controllers/history-db.js';
 import type { ModelRouter } from '../controllers/router.js';
@@ -54,17 +54,17 @@ const SESSION_REUSE_PLATFORMS: ReadonlySet<string> = new Set(['chatglm', 'chatgp
  *
  * 因此这里把 SSE 回答、SSE 思考、DOM 拼接文本合并去重后一起交给转换器。
  */
-export function buildReparseInput(parseSource: string, fullResponse: string): string {
-  // 思考内容来自 provider 写下的「主轮全局」。
-  // ⚠️ 辅助通道不写这些全局（见 chatglm.ts 的说明），所以这里拿到的永远
-  //    是**主轮**的思考，不会被并行的压缩请求污染。
-  let think = '';
-  try {
-    think = getLastRawSse().think ?? '';
-  } catch {
-    // 忽略：拿不到思考就用剩下的两个信号
-  }
-
+export function buildReparseInput(
+  parseSource: string,
+  fullResponse: string,
+  /**
+   * 本轮 SSE 里的思考文本。
+   *
+   * ⚠️ 2026-12-01 起由**调用方**从 `ChatResponse.metadata.sse` 取出来传进来：
+   * 模块级全局在多实例并行时会串台（A 的恢复轮读到 B 的思考）。
+   */
+  think = '',
+): string {
   let ordered: string[] = [];
   for (const piece of [parseSource, think, fullResponse]) {
     const p = (piece ?? '').trim();

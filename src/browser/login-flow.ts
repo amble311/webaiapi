@@ -447,14 +447,9 @@ async function loginOnPlatform(ctx: {
   /* ---------------- 抓凭证 ---------------- */
   if (existing.length > 0 && targetAccountId === null) {
     console.log(
-      `\n${bold('⚠️  请先在打开的浏览器里退出当前账号，再登录目标账号。')}\n` +
-        '   否则抓到的还是上一个人 —— 抓完会打印身份给你核对。\n' +
+      `\n${bold('ℹ️  登录前会自动清掉本平台的旧会话（cookie + 本地存储）。')}\n` +
+        '   所以页面打开时是「未登录」状态，直接登录目标账号即可。\n' +
         `   已有: ${existing.map((acc) => `${acc.id}(${acc.label})`).join(', ')}`,
-    );
-  }
-  if (existing.length > 0) {
-    console.log(
-      `\n（当前浏览器里可能是上面的登录态。清不掉时，可在浏览器里开一个隐私窗口登录。）`,
     );
   }
 
