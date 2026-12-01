@@ -23,6 +23,7 @@ import { logError } from '../log/error-log.js';
 import { evaluateFn, iife } from '../browser/js-eval.js';
 import { STEALTH_JS } from '../browser/stealth.js';
 import { disposeChannel, getChannelPage, loadCookies, peekPage } from '../browser/manager.js';
+import { humanType } from '../browser/human.js';
 import { pageBelongsToPlatform } from '../browser/platforms.js';
 import { PlatformUnavailableError } from '../utils/errors.js';
 import { BaseProvider, type ChatRequest, type ChatResponse } from './base.js';
@@ -568,7 +569,8 @@ if (ok) return true;
  * （日志「编辑器文本 0 字符（期望 23）」✗）→ 退回**真实按键**（React 只认这个）。 */
 try {
   if ((await editorText(page)).trim().length === 0) {
-    await page.keyboard.type(text, { delay: 1 });
+    // 拟人化：短文本逐字随机间隔，长文本粘贴（`delay: 1` 是机器节奏）
+    await humanType(page, text);
     return true;
   }
 } catch {
@@ -980,7 +982,7 @@ export class ChatGptBrowserProvider extends BaseProvider {
       let typed = await editorText(page);
       /* ⚠️ 兜底：编辑器仍是空的（切新对话后 execCommand 会落空）→ 真实按键。 */
       if (typed.trim().length === 0) {
-        await page.keyboard.type(text, { delay: 1 }).catch(() => undefined);
+        await humanType(page, text).catch(() => undefined);
         await sleep(600);
         typed = await editorText(page);
       }

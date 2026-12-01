@@ -9,7 +9,11 @@ import { STEALTH_JS } from '../../src/browser/stealth.js';
  * 一旦有人误删/误改，能立刻发现，而不是等到线上出现「正文乱码」才察觉。
  *
  * ⚠️ `SSE_CAPTURE_JS` 自 2026-10-14 起**不再是逐字节一致**：为侦察「平台请求体是否接受
- * 客户端工具定义」，追加了请求体捕获（`__glmSSEBodiesGet`）。`STEALTH_JS` 仍然一致。
+ * 客户端工具定义」，追加了请求体捕获（`__glmSSEBodiesGet`）。
+ *
+ * ⚠️ `STEALTH_JS` 自 2026-11-30 起也**不再逐字节一致**：它原本是 Chromium 版脚本，
+ * 被塞进 Firefox 后伪造了 `window.chrome` / `vendor=Google Inc.` / Chrome PDF 插件，
+ * 反而制造了矛盾指纹。现在按引擎分支：Firefox 只藏 `webdriver`，Chromium 专属项一律跳过。
  */
 describe('SSE_CAPTURE_JS', () => {
   it('非空且是立即执行函数', () => {
@@ -57,5 +61,20 @@ describe('STEALTH_JS', () => {
     for (const needle of ['webdriver', 'plugins', 'languages', 'navigator']) {
       expect(STEALTH_JS).toContain(needle);
     }
+  });
+
+  it('⭐ 按引擎分支：Firefox 在 Chrome 专属伪造之前就 return', () => {
+    // 真实 Firefox 没有 window.chrome / vendor=Google Inc. / Chrome PDF 插件，
+    // 伪造它们等于自曝。顺序必须是「判定 isFirefox → return」在伪造之前。
+    const guard = STEALTH_JS.indexOf('if (isFirefox) return');
+    expect(guard).toBeGreaterThan(-1);
+    for (const chromeOnly of ["navigator, 'vendor'", 'if (!window.chrome)', "navigator, 'plugins'"]) {
+      expect(STEALTH_JS.indexOf(chromeOnly)).toBeGreaterThan(guard);
+    }
+  });
+
+  it('webdriver 的隐藏对两种引擎都生效（在 guard 之前）', () => {
+    const guard = STEALTH_JS.indexOf('if (isFirefox) return');
+    expect(STEALTH_JS.indexOf('webdriver')).toBeLessThan(guard);
   });
 });

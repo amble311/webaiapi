@@ -711,6 +711,24 @@ export interface ParseOptions {
   validateSearchReplace: boolean;
 }
 
+/**
+ * 动作恢复轮本身的失败（**不是**「恢复轮跑完了但没恢复出工具」）。
+ *
+ * 只在这一轮确实发起过恢复轮、且它抛错时存在。带上上游给的冷却窗口，
+ * 上层才能告诉客户端「多久之后再试」—— 否则恢复轮被限流时，客户端只看到
+ * 一句「本轮未产出正文」，既不知道原因、也不知道该等多久，往往会立刻重发，
+ * 再次撞同一堵墙。
+ */
+export interface RecoveryFailure {
+  message: string;
+  code: string | null;
+  statusCode: number;
+  /** 上游建议的等待秒数（来自冷却窗口；无则不设）。 */
+  retryAfterSeconds?: number;
+  /** 失败分类（`providers/failure.ts`），仅用于日志。 */
+  failureKind?: string;
+}
+
 export interface ParseOutcome {
   /** 要发给客户端的文本。 */
   parsedText: string;
@@ -718,6 +736,8 @@ export interface ParseOutcome {
   parsedToolCalls: ToolCallPayload[];
   /** 实际使用的平台（reparse 可能切平台，但这里只用于日志）。 */
   finishReason: 'stop' | 'tool_calls';
+  /** 动作恢复轮抛错时的信息（供上层补 `retry_after`）。 */
+  recoveryFailure?: RecoveryFailure;
 }
 
 /**
@@ -1095,6 +1115,9 @@ export async function parseAndRecoverToolCalls(params: {
       Boolean(unavailableClaim) ||
       (hasNoAnswerText && hasMaterial));
 
+  /* 恢复轮**抛错**时留下的信息（区别于「跑完了但没恢复出工具」）。 */
+  let recoveryFailure: RecoveryFailure | undefined;
+
   if (needsRecovery) {
     const remaining = deadlineTs - Date.now();
     const uniqueNames = [...new Set(droppedUnknownNames)];
@@ -1163,7 +1186,26 @@ export async function parseAndRecoverToolCalls(params: {
           );
         }
       } catch (error) {
-        logger.warn(`[tool_calls] 动作恢复轮失败: ${errorMessage(error)}`);
+        /* 恢复轮失败不能只写日志：若上游是「限流 / 额度耗尽」，它带来的冷却窗口
+         * 是**客户端唯一能用来退避的依据**。留在这里，空响应时随 error 帧下发。 */
+        const info = openAiErrorOf(error);
+        recoveryFailure = {
+          message: info.message,
+          code: info.code,
+          statusCode: info.statusCode,
+          ...(info.retryAfterSeconds !== undefined
+            ? { retryAfterSeconds: info.retryAfterSeconds }
+            : {}),
+          ...(error instanceof PlatformUnavailableError && error.failureKind
+            ? { failureKind: error.failureKind }
+            : {}),
+        };
+        logger.warn(
+          `[tool_calls] 动作恢复轮失败: ${errorMessage(error)}` +
+            (recoveryFailure.retryAfterSeconds !== undefined
+              ? `（建议 ${recoveryFailure.retryAfterSeconds.toFixed(0)}s 后重试）`
+              : ''),
+        );
       }
     }
   }
@@ -1339,6 +1381,7 @@ export async function parseAndRecoverToolCalls(params: {
     parsedText,
     parsedToolCalls,
     finishReason: parsedToolCalls.length > 0 ? 'tool_calls' : 'stop',
+    ...(recoveryFailure ? { recoveryFailure } : {}),
   };
 }
 
@@ -1459,8 +1502,13 @@ export async function* streamChatCompletion(
        * ⚠️ 文案必须**如实**（见 `EMPTY_RESPONSE_NOTICE` 的说明）：真因通常是
        *    平台整轮只产出思考、没有正文，与「请求太大」无关。 */
       if (!parsedText && parsedToolCalls.length === 0 && !fullResponse) {
+        /* 兜底轮若是**被限流/额度耗尽**打掉的，把它的冷却窗口带给客户端 ——
+         * 否则客户端只看到「本轮未产出正文」，既不知道原因也不知道该等多久，
+         * 往往立刻重发，再次撞同一堵墙。 */
+        const recovery = outcome.recoveryFailure;
         logger.warn(
-          '[tool_calls] 空响应（首轮无正文、兜底轮也没恢复出内容）：如实告知客户端后结束',
+          '[tool_calls] 空响应（首轮无正文、兜底轮也没恢复出内容）：如实告知客户端后结束' +
+            (recovery ? `；兜底轮失败原因：${recovery.message}` : ''),
         );
         /* ⚠️ 走 error 帧而不是 assistant content（2026-11-20）：
          * 写进正文会被客户端当作模型说的话存进历史，下一轮再喂回去，
@@ -1472,6 +1520,9 @@ export async function* streamChatCompletion(
             message: EMPTY_RESPONSE_NOTICE,
             type: 'upstream_error',
             code: 'empty_response',
+            ...(recovery?.retryAfterSeconds !== undefined
+              ? { retry_after: Math.max(1, Math.round(recovery.retryAfterSeconds)) }
+              : {}),
           },
         });
         yield DONE;

@@ -44,6 +44,7 @@ import {
   transferAccountBusy,
 } from '../browser/manager.js';
 import { settings } from '../config.js';
+import { humanType } from '../browser/human.js';
 import { pageBelongsToPlatform } from '../browser/platforms.js';
 import { classifyFailure, verdictFor } from './failure.js';
 import { listAccounts, loadAuth } from '../browser/credentials.js';
@@ -1632,7 +1633,9 @@ export class ChatGLMBrowserProvider extends BaseProvider {
           } catch {
             // 焦点失败也继续尝试键盘输入
           }
-          await this.page.keyboard.type(message, { delay: 5 });
+          /* 键盘兜底同样走拟人化节奏（短文本逐字、长文本粘贴）：
+           * 原来固定 `delay: 5` 是 5ms/字符的机器节奏。 */
+          await humanType(this.page, message);
         }
 
         // 回读校验：确认内容真的进了输入框（否则「清空」会被误判为发送成功）

@@ -140,10 +140,21 @@ describe('identityStrength', () => {
     expect(identityStrength('deepseek', guest)).toBe('session');
   });
 
-  it('⭐ deepseek 真实账号（有 bearer）→ user', () => {
+  it('⭐ deepseek 只有 bearer + ds_session_id（游客/拿不到用户）→ session，不算登录', () => {
+    /* 2026-11-30 事故：游客也有 64 字符 bearer，旧实现直接判 user →
+     * 重登被存成游客会话（label `session:…`），服务启动即 40003。 */
+    const guestWithToken = {
+      bearer: 'x'.repeat(64),
+      cookies: [cookie('ds_session_id', 'abc'), cookie('c', '1')],
+    } as unknown as Parameters<typeof identityStrength>[1];
+    expect(identityStrength('deepseek', guestWithToken)).toBe('session');
+  });
+
+  it('⭐ deepseek 真实账号（拿到用户身份）→ user', () => {
     const real = {
       bearer: 'x'.repeat(64),
       cookies: [cookie('ds_session_id', 'abc'), cookie('c', '1')],
+      account_info: { identifier: 'uid_123', label: '徐崇夏' },
     } as unknown as Parameters<typeof identityStrength>[1];
     expect(identityStrength('deepseek', real)).toBe('user');
   });

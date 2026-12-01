@@ -34,6 +34,7 @@ import {
   peekPage,
 } from '../browser/manager.js';
 import { loadAuth, updateAuthBearer } from '../browser/credentials.js';
+import { humanClick, humanPause, humanType } from '../browser/human.js';
 import { pageBelongsToPlatform } from '../browser/platforms.js';
 import {
   classifyLoginState,
@@ -372,12 +373,15 @@ export class DeepSeekBrowserProvider extends BaseProvider {
 
     if (this.tokenInitInstalledFor !== this.accountId) {
       try {
-        /* ⚠️ force=true：这是**给某个账号新装**脚本 —— 同一个 context 里可能还挂着
-         * 上一个账号的脚本（它会先把旧 token 写进去），不强制覆盖就会继续用别人的 token。 */
-        await page.context().addInitScript({ content: initTokenJs(token, true) });
+        /* ⚠️ `force=false`（2026-11-30）：档案里**已经有 token 就绝不覆盖**。
+         * 原因：deepseek 会轮换 token，浏览器里那份是应用自己刷新出的**更新版本**；
+         * 用凭证文件里的旧 token 强行覆盖 → 页面会话立刻失效（`code=40003`），
+         * 表现为「刚登录完服务又说没登录」。
+         * 凭证文件的 token 只在**页面完全没有 token**（全新档案）时才用。 */
+        await page.context().addInitScript({ content: initTokenJs(token, false) });
         this.tokenInitInstalledFor = this.accountId;
         needReload = true;
-        logger.info(`[deepseek] 已注入「启动前种 token」脚本（账号 ${this.accountId}，强制覆盖）`);
+        logger.info(`[deepseek] 已注入「启动前种 token」脚本（账号 ${this.accountId}，仅在页面无 token 时写入）`);
       } catch (error) {
         logger.warn(`[deepseek] 注入 token 脚本失败: ${String(error)}`);
       }
@@ -618,8 +622,12 @@ export class DeepSeekBrowserProvider extends BaseProvider {
       );
     }
 
-    await input.click();
-    await input.fill(text);
+    /* 拟人化落字（2026-11-30）：鼠标移过去 → 点击取焦点 → 短文本逐字打 /
+     * 长文本粘贴 → 发送前停顿 → 回车。旧实现 `fill()` 是 0ms 一次性写入，
+     * 不产生任何按键序列，是最典型的自动化特征。 */
+    await humanClick(page, input);
+    await humanType(input, text);
+    await humanPause(150, 550);
     await input.press('Enter');
   }
 

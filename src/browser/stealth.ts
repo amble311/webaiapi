@@ -1,11 +1,240 @@
 /**
- * 反检测脚本（浏览器注入用）—— 与 `legacy-python/src/browser/stealth.py` 中的
- * `STEALTH_JS` **逐字节一致**（用脚本抽取而非手抄，避免抄错）。
+ * 反检测脚本（浏览器注入用）。
+ *
+ * ## 2026-11-30 重写：按引擎分支，不再「一套 Chromium 脚本塞进 Firefox」
+ *
+ * 旧实现是从 Python 版原样搬来的 **Chromium 反检测脚本**，而本项目跑的是
+ * **Firefox**。于是它伪造了 `window.chrome`、`navigator.vendor = 'Google Inc.'`、
+ * Chrome 的 5 个 PDF 插件、`navigator.mimeTypes` —— 这些值在真实 Firefox 里
+ * **本来就应该不存在**，硬造出来等于新增一组自相矛盾的指纹（Firefox 引擎 +
+ * Chrome 特征），比完全不伪装更容易被判定为自动化。
+ *
+ * 现在的规则：
+ * - **两种引擎都做**：藏 `navigator.webdriver`（自动化最经典的标志）。
+ * - **只有 Chromium 才做**：UA 相关伪造、`window.chrome`、plugins、WebGL 等。
+ * - **Firefox 一律不加 Chrome 特征**：真实 Firefox 长什么样就是什么样；
+ *   UA 也不再被改成 Chrome（见 `manager.ts`，已删除 UA 覆盖）。
  *
  * 用法：`page.addInitScript({ content: STEALTH_JS })`
  * —— 用 `{ content }` 形式而不是裸字符串，避免 Playwright 把字符串当成文件路径。
- *
- * TODO（可选）：有类型化空间 —— 可改写成真正的 TS 函数以获得类型检查与断点调试。
- * 当前优先保证与原实现行为一致。
  */
-export const STEALTH_JS = "\n(() => {\n    'use strict';\n\n    // ---- 1.1 隐藏 webdriver 标志 ----\n    // Playwright/Selenium 默认会设置 navigator.webdriver = true，这是最常见的检测点\n    try {\n        Object.defineProperty(Navigator.prototype, 'webdriver', {\n            get: () => undefined,\n            configurable: true,\n        });\n    } catch (e) {}\n    // 兜底：直接删除属性\n    try {\n        delete Navigator.prototype.webdriver;\n    } catch (e) {}\n\n    // ---- 1.2 伪造 navigator.languages ----\n    try {\n        Object.defineProperty(navigator, 'languages', {\n            get: () => ['zh-CN', 'zh', 'en-US', 'en'],\n            configurable: true,\n        });\n    } catch (e) {}\n\n    // ---- 1.3 伪造 navigator.platform（与 Linux x86_64 UA 匹配）----\n    try {\n        Object.defineProperty(navigator, 'platform', {\n            get: () => 'Linux x86_64',\n            configurable: true,\n        });\n    } catch (e) {}\n\n    // ---- 1.4 伪造 navigator.vendor ----\n    try {\n        Object.defineProperty(navigator, 'vendor', {\n            get: () => 'Google Inc.',\n            configurable: true,\n        });\n    } catch (e) {}\n\n    // ---- 1.5 伪造 navigator.plugins（Chromium 默认有 5 个 PDF 相关插件）----\n    // 自动化模式下 plugins 为空数组，会被检测\n    try {\n        const fakePluginData = [\n            { name: 'PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },\n            { name: 'Chrome PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },\n            { name: 'Chromium PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },\n            { name: 'Microsoft Edge PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },\n            { name: 'WebKit built-in PDF', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },\n        ];\n        const fakePlugins = fakePluginData.map(p => {\n            const plugin = Object.create(Plugin.prototype);\n            Object.defineProperties(plugin, {\n                name: { value: p.name },\n                filename: { value: p.filename },\n                description: { value: p.description },\n                length: { value: 1 },\n            });\n            return plugin;\n        });\n        Object.defineProperty(navigator, 'plugins', {\n            get: () => fakePlugins,\n            configurable: true,\n        });\n    } catch (e) {}\n\n    // ---- 1.6 伪造 navigator.mimeTypes ----\n    try {\n        const fakeMimeTypes = [\n            { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },\n            { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' },\n        ];\n        Object.defineProperty(navigator, 'mimeTypes', {\n            get: () => fakeMimeTypes,\n            configurable: true,\n        });\n    } catch (e) {}\n\n    // ---- 1.7 伪造 hardwareConcurrency / deviceMemory ----\n    try {\n        Object.defineProperty(navigator, 'hardwareConcurrency', {\n            get: () => 8,\n            configurable: true,\n        });\n    } catch (e) {}\n    try {\n        Object.defineProperty(navigator, 'deviceMemory', {\n            get: () => 8,\n            configurable: true,\n        });\n    } catch (e) {}\n\n    // ---- 1.8 修复 navigator.permissions.query ----\n    // 自动化模式下 permissions.query 行为异常，部分网站用于检测\n    try {\n        const originalQuery = navigator.permissions && navigator.permissions.query;\n        if (originalQuery) {\n            navigator.permissions.query = function (parameters) {\n                if (parameters && parameters.name === 'notifications') {\n                    return Promise.resolve({\n                        state: typeof Notification !== 'undefined'\n                            ? Notification.permission\n                            : 'prompt',\n                        onchange: null,\n                    });\n                }\n                return originalQuery.call(navigator.permissions, parameters);\n            };\n        }\n    } catch (e) {}\n\n    // ---- 1.9 注入 window.chrome（Chromium 正常有此对象）----\n    // 自动化模式下 window.chrome 可能缺失或被简化\n    try {\n        if (!window.chrome) {\n            window.chrome = {};\n        }\n        if (!window.chrome.runtime) {\n            window.chrome.runtime = {\n                // 真实 Chrome 在扩展未安装时也保留 runtime 对象\n                OnInstalledReason: { CHROME_UPDATE: 'chrome_update', INSTALL: 'install', UPDATE: 'update' },\n                OnRestartRequiredReason: { APP_UPDATE: 'app_update', OS_UPDATE: 'os_update', PERIODIC: 'periodic' },\n                PlatformArch: { ARM: 'arm', ARM64: 'arm64', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },\n                PlatformOs: { ANDROID: 'android', CROS: 'cros', LINUX: 'linux', MAC: 'mac', OPENBSD: 'openbsd', WIN: 'win' },\n            };\n        }\n        // chrome.app 在普通浏览时存在\n        if (!window.chrome.app) {\n            window.chrome.app = { isInstalled: false };\n        }\n    } catch (e) {}\n\n    // ---- 1.10 伪造 WebGL vendor/renderer ----\n    // 自动化模式下 GPU 信息可能为 SwiftShader，明显暴露虚拟环境\n    try {\n        const getParameter = WebGLRenderingContext.prototype.getParameter;\n        WebGLRenderingContext.prototype.getParameter = function (parameter) {\n            // UNMASKED_VENDOR_WEBGL = 37445\n            if (parameter === 37445) return 'Intel Inc.';\n            // UNMASKED_RENDERER_WEBGL = 37446\n            if (parameter === 37446) return 'Intel(R) Iris(R) Plus Graphics 640 (Kaby Lake 3 eDRAM)';\n            return getParameter.call(this, parameter);\n        };\n        // WebGL2 同样处理\n        if (typeof WebGL2RenderingContext !== 'undefined') {\n            const getParameter2 = WebGL2RenderingContext.prototype.getParameter;\n            WebGL2RenderingContext.prototype.getParameter = function (parameter) {\n                if (parameter === 37445) return 'Intel Inc.';\n                if (parameter === 37446) return 'Intel(R) Iris(R) Plus Graphics 640 (Kaby Lake 3 eDRAM)';\n                return getParameter2.call(this, parameter);\n            };\n        }\n    } catch (e) {}\n\n    // ---- 1.11 隐藏 Playwright/CDP 痕迹 ----\n    // Runtime.enable 会在 console.debug 上留下 stack trace，部分网站通过此检测\n    try {\n        const originalDebug = console.debug;\n        console.debug = function () {\n            return originalDebug.apply(console, arguments);\n        };\n        // 移除 console.debug.toString 暴露的原生代码特征\n        try {\n            Object.defineProperty(console.debug, 'toString', {\n                value: () => 'function debug() { [native code] }',\n            });\n        } catch (e) {}\n    } catch (e) {}\n\n    // ---- 1.12 修复 iframe contentWindow 检测 ----\n    // 部分网站通过 iframe.contentWindow.chrome 检测自动化\n    try {\n        const originalContentWindow = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow');\n        if (originalContentWindow && originalContentWindow.get) {\n            Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {\n                get: function () {\n                    const result = originalContentWindow.get.call(this);\n                    if (result) {\n                        try {\n                            if (!result.chrome) result.chrome = window.chrome;\n                        } catch (e) {}\n                    }\n                    return result;\n                },\n                configurable: true,\n            });\n        }\n    } catch (e) {}\n\n    // ---- 1.13 隐藏自动化相关的 toString 痕迹 ----\n    // 自定义的函数 toString 会暴露 \"function () { ... }\" 而非 native code\n    const nativeToStringFn = Function.prototype.toString;\n    const fakeNativeToString = function () {\n        if (this === fakeNativeToString) return 'function toString() { [native code] }';\n        // 对我们 override 的函数返回 native code\n        if (typeof this === 'function' && this.__native__) return this.__native__;\n        return nativeToStringFn.call(this);\n    };\n    // 不强制替换，避免破坏正常 JS 行为\n\n    // ---- 1.14 修复 navigator.getBattery（部分网站用于指纹）----\n    try {\n        if (!navigator.getBattery) {\n            navigator.getBattery = () => Promise.resolve({\n                charging: true,\n                chargingTime: 0,\n                dischargingTime: Infinity,\n                level: 1,\n                addEventListener: () => {},\n                removeEventListener: () => {},\n            });\n        }\n    } catch (e) {}\n\n    // ---- 1.15 媒体设备伪造 ----\n    // 自动化模式下 navigator.mediaDevices.enumerateDevices 可能返回空\n    try {\n        if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {\n            const originalEnumerate = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);\n            navigator.mediaDevices.enumerateDevices = async function () {\n                const devices = await originalEnumerate();\n                if (devices && devices.length > 0) return devices;\n                // 返回伪造的音频/视频设备\n                return [\n                    { kind: 'audioinput', deviceId: 'default', groupId: 'default', label: '' },\n                    { kind: 'audiooutput', deviceId: 'default', groupId: 'default', label: '' },\n                    { kind: 'videoinput', deviceId: 'default', groupId: 'default', label: '' },\n                ];\n            };\n        }\n    } catch (e) {}\n\n})();\n";
+export const STEALTH_JS = `
+(() => {
+    'use strict';
+
+    const ua = String(navigator.userAgent || '');
+    const isFirefox = ua.indexOf('Firefox') !== -1;
+
+    // ---- 通用 1：隐藏 webdriver 标志 ----
+    // Playwright / Selenium 驱动下 navigator.webdriver === true，是最常见的检测点。
+    try {
+        Object.defineProperty(Navigator.prototype, 'webdriver', {
+            get: () => undefined,
+            configurable: true,
+        });
+    } catch (e) {}
+    try {
+        delete Navigator.prototype.webdriver;
+    } catch (e) {}
+
+    // ---- Firefox：到此为止 ----
+    // 真实 Firefox 没有 window.chrome、vendor 是空串、没有 Chrome 的 PDF 插件，
+    // 伪造它们只会制造矛盾指纹。语言 / 平台等保持浏览器真实值。
+    if (isFirefox) return;
+
+    // ================== 以下仅 Chromium ==================
+
+    // ---- 伪造 navigator.languages ----
+    try {
+        Object.defineProperty(navigator, 'languages', {
+            get: () => ['zh-CN', 'zh', 'en-US', 'en'],
+            configurable: true,
+        });
+    } catch (e) {}
+
+    // ---- 伪造 navigator.platform（与 Linux x86_64 UA 匹配）----
+    try {
+        Object.defineProperty(navigator, 'platform', {
+            get: () => 'Linux x86_64',
+            configurable: true,
+        });
+    } catch (e) {}
+
+    // ---- 伪造 navigator.vendor ----
+    try {
+        Object.defineProperty(navigator, 'vendor', {
+            get: () => 'Google Inc.',
+            configurable: true,
+        });
+    } catch (e) {}
+
+    // ---- 伪造 navigator.plugins（Chromium 默认有 5 个 PDF 相关插件）----
+    // 自动化模式下 plugins 为空数组，会被检测
+    try {
+        const fakePluginData = [
+            { name: 'PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+            { name: 'Chrome PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+            { name: 'Chromium PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+            { name: 'Microsoft Edge PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+            { name: 'WebKit built-in PDF', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+        ];
+        const fakePlugins = fakePluginData.map(p => {
+            const plugin = Object.create(Plugin.prototype);
+            Object.defineProperties(plugin, {
+                name: { value: p.name },
+                filename: { value: p.filename },
+                description: { value: p.description },
+                length: { value: 1 },
+            });
+            return plugin;
+        });
+        Object.defineProperty(navigator, 'plugins', {
+            get: () => fakePlugins,
+            configurable: true,
+        });
+    } catch (e) {}
+
+    // ---- 伪造 navigator.mimeTypes ----
+    try {
+        const fakeMimeTypes = [
+            { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
+            { type: 'text/pdf', suffixes: 'pdf', description: 'Portable Document Format' },
+        ];
+        Object.defineProperty(navigator, 'mimeTypes', {
+            get: () => fakeMimeTypes,
+            configurable: true,
+        });
+    } catch (e) {}
+
+    // ---- 伪造 hardwareConcurrency / deviceMemory ----
+    try {
+        Object.defineProperty(navigator, 'hardwareConcurrency', {
+            get: () => 8,
+            configurable: true,
+        });
+    } catch (e) {}
+    try {
+        Object.defineProperty(navigator, 'deviceMemory', {
+            get: () => 8,
+            configurable: true,
+        });
+    } catch (e) {}
+
+    // ---- 修复 navigator.permissions.query ----
+    // 自动化模式下 permissions.query 行为异常，部分网站用于检测
+    try {
+        const originalQuery = navigator.permissions && navigator.permissions.query;
+        if (originalQuery) {
+            navigator.permissions.query = function (parameters) {
+                if (parameters && parameters.name === 'notifications') {
+                    return Promise.resolve({
+                        state: typeof Notification !== 'undefined'
+                            ? Notification.permission
+                            : 'prompt',
+                        onchange: null,
+                    });
+                }
+                return originalQuery.call(navigator.permissions, parameters);
+            };
+        }
+    } catch (e) {}
+
+    // ---- 注入 window.chrome（Chromium 正常有此对象）----
+    try {
+        if (!window.chrome) {
+            window.chrome = {};
+        }
+        if (!window.chrome.runtime) {
+            window.chrome.runtime = {
+                OnInstalledReason: { CHROME_UPDATE: 'chrome_update', INSTALL: 'install', UPDATE: 'update' },
+                OnRestartRequiredReason: { APP_UPDATE: 'app_update', OS_UPDATE: 'os_update', PERIODIC: 'periodic' },
+                PlatformArch: { ARM: 'arm', ARM64: 'arm64', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
+                PlatformOs: { ANDROID: 'android', CROS: 'cros', LINUX: 'linux', MAC: 'mac', OPENBSD: 'openbsd', WIN: 'win' },
+            };
+        }
+        if (!window.chrome.app) {
+            window.chrome.app = { isInstalled: false };
+        }
+    } catch (e) {}
+
+    // ---- 伪造 WebGL vendor/renderer ----
+    try {
+        const getParameter = WebGLRenderingContext.prototype.getParameter;
+        WebGLRenderingContext.prototype.getParameter = function (parameter) {
+            if (parameter === 37445) return 'Intel Inc.';
+            if (parameter === 37446) return 'Intel(R) Iris(R) Plus Graphics 640 (Kaby Lake 3 eDRAM)';
+            return getParameter.call(this, parameter);
+        };
+        if (typeof WebGL2RenderingContext !== 'undefined') {
+            const getParameter2 = WebGL2RenderingContext.prototype.getParameter;
+            WebGL2RenderingContext.prototype.getParameter = function (parameter) {
+                if (parameter === 37445) return 'Intel Inc.';
+                if (parameter === 37446) return 'Intel(R) Iris(R) Plus Graphics 640 (Kaby Lake 3 eDRAM)';
+                return getParameter2.call(this, parameter);
+            };
+        }
+    } catch (e) {}
+
+    // ---- 隐藏 Playwright/CDP 痕迹 ----
+    try {
+        const originalDebug = console.debug;
+        console.debug = function () {
+            return originalDebug.apply(console, arguments);
+        };
+        try {
+            Object.defineProperty(console.debug, 'toString', {
+                value: () => 'function debug() { [native code] }',
+            });
+        } catch (e) {}
+    } catch (e) {}
+
+    // ---- 修复 iframe contentWindow 检测 ----
+    try {
+        const originalContentWindow = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow');
+        if (originalContentWindow && originalContentWindow.get) {
+            Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
+                get: function () {
+                    const result = originalContentWindow.get.call(this);
+                    if (result) {
+                        try {
+                            if (!result.chrome) result.chrome = window.chrome;
+                        } catch (e) {}
+                    }
+                    return result;
+                },
+                configurable: true,
+            });
+        }
+    } catch (e) {}
+
+    // ---- 修复 navigator.getBattery（部分网站用于指纹）----
+    try {
+        if (!navigator.getBattery) {
+            navigator.getBattery = () => Promise.resolve({
+                charging: true,
+                chargingTime: 0,
+                dischargingTime: Infinity,
+                level: 1,
+                addEventListener: () => {},
+                removeEventListener: () => {},
+            });
+        }
+    } catch (e) {}
+
+    // ---- 媒体设备伪造 ----
+    try {
+        if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+            const originalEnumerate = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+            navigator.mediaDevices.enumerateDevices = async function () {
+                const devices = await originalEnumerate();
+                if (devices && devices.length > 0) return devices;
+                return [
+                    { kind: 'audioinput', deviceId: 'default', groupId: 'default', label: '' },
+                    { kind: 'audiooutput', deviceId: 'default', groupId: 'default', label: '' },
+                    { kind: 'videoinput', deviceId: 'default', groupId: 'default', label: '' },
+                ];
+            };
+        }
+    } catch (e) {}
+})();
+`;

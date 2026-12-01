@@ -365,9 +365,17 @@ export function identityStrength(platform: string, auth: AuthRecord): IdentitySt
   }
 
   if (platform === 'deepseek') {
-    // 真实登录后请求里才带 authorization（实测真身是 64 字符 bearer）
-    if (bearer) return 'user';
-    return getCookieValue(auth.cookies, 'ds_session_id') ? 'session' : 'unknown';
+    /* ⚠️ 不能只看「有没有 bearer」：**游客也有 bearer + ds_session_id**。
+     * `extractDeepseek` 拿不到真实用户时会退成 `session:<id>` / `token:<8>...`，
+     * 这就是游客（或 `/users/current` 失败）的特征。
+     * 2026-11-30 事故：重登被存成游客会话（account_info.label = `session:547b…`），
+     * 服务启动即 40003，用户以为「刚登录又失效」。
+     * 现在：只有拿到**真实身份**（identifier/label 不是 session:/token: 形式）才算登录成功。 */
+    const label = str(info['label']);
+    if (!label || label === 'unknown' || label.startsWith('session:') || label.startsWith('token:')) {
+      return getCookieValue(auth.cookies, 'ds_session_id') ? 'session' : 'unknown';
+    }
+    return bearer ? 'user' : 'session';
   }
 
   /* 通用兜底：

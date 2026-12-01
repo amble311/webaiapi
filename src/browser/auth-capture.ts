@@ -30,6 +30,7 @@ import {
 } from 'playwright';
 
 import { resolveBrowserProxy } from './manager.js';
+import { clearStaleProfileLock } from './profile-lock.js';
 import { expandHome, settings } from '../config.js';
 import { logger } from '../log/logger.js';
 import {
@@ -462,20 +463,53 @@ export class AuthCapture {
         /* 复用它已有的 context；没有就新建。⚠️ 不要动用户正在看的标签页 —— 下面另开一个新页。 */
         this.context = this.browser.contexts()[0] ?? (await this.browser.newContext());
       } else if (useFirefox) {
-        /* Firefox + 空白 context（= 2026-10-19 之前一直在用、且能过 Cloudflare 的路径）。
-         * ⚠️ Firefox 的档案**存不住 cookie**（实测），所以这里不做持久化，
-         * 也就不用 `BROWSER_PROFILE_DIR`（只有 `LOGIN_BROWSER=chrome` 时才用它）。 */
-        logger.info(
-          '使用 Firefox 登录（默认；能过 Cloudflare Turnstile）。' +
-            (profileDirRaw ? '持久化档案仅对 LOGIN_BROWSER=chrome 生效。' : ''),
-        );
-        /* ⚠️ 登录流程同样要显式传代理（Playwright 不读环境变量）✗ */
+        /* Firefox（能过 Cloudflare Turnstile）+ **持久化档案**（2026-11-30）。
+         *
+         * 登录与运行共用同一个档案目录：Google / 平台登录态、localStorage、
+         * IndexedDB 全部留在档案里 → 服务启动时浏览器「带着所有内容」起来，
+         * 而不是一台全新机器（用户要求「像普通用户」）。
+         *
+         * ⚠️ 旧注释说「Firefox 档案存不住 cookie」是**旧结论**：2026-11-30 实测
+         * `launchPersistentContext` 的 cookie 与 localStorage 都能跨重启保留
+         * （普通 cookie；**会话 cookie** 仍会丢，靠 `auth/{platform}` 里的凭证兜底）。
+         * ⚠️ 同一档案不能被两个进程同时打开：服务在跑时先 `webaiapi stop`。 */
         const loginProxy = resolveBrowserProxy();
-        this.browser = await firefox.launch({
-          headless: this.headless,
-          ...(loginProxy ? { proxy: { server: loginProxy } } : {}),
-        });
-        this.context = await this.browser.newContext();
+        const profileDir = profileDirRaw ? expandHome(profileDirRaw) : '';
+        if (!profileDir) {
+          logger.info('使用 Firefox 登录（临时档案；每次都是新浏览器）');
+          this.browser = await firefox.launch({
+            headless: this.headless,
+            ...(loginProxy ? { proxy: { server: loginProxy } } : {}),
+          });
+          this.context = await this.browser.newContext();
+        } else {
+          try {
+            mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+            // 上次进程退出时可能留下「指向死 pid」的锁 → 先清掉，否则登录打不开
+            if (clearStaleProfileLock(profileDir)) {
+              logger.warn(`清理了陈旧的浏览器档案锁（上次进程已退出但锁还在）: ${profileDir}`);
+            }
+            logger.info(
+              `使用 Firefox 持久化档案（登录态跨启动保留，与运行期共用）: ${profileDir}`,
+            );
+            this.context = await firefox.launchPersistentContext(profileDir, {
+              headless: this.headless,
+              viewport: { width: 1920, height: 1080 },
+              locale: 'zh-CN',
+              ...(loginProxy ? { proxy: { server: loginProxy } } : {}),
+            });
+            const derived = this.context.browser();
+            if (!derived) throw new Error('持久化上下文没有返回 browser 实例');
+            this.browser = derived;
+          } catch (error) {
+            throw new Error(
+              `打开 Firefox 持久化档案失败: ${String(error).slice(0, 160)}。` +
+                '最常见原因是 **webaiapi 服务正在运行并占用该档案** → 先 `webaiapi stop` 再登录；' +
+                '也可能是上一次的登录窗口没关干净。' +
+                '只想临时开个干净浏览器可设 `BROWSER_PROFILE_DIR=`（空）。',
+            );
+          }
+        }
       } else if (profileDirRaw) {
         const profileDir = expandHome(profileDirRaw);
         try {

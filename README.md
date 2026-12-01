@@ -98,7 +98,7 @@ curl -N -X POST http://localhost:8631/v1/chat/completions \
 
 | 命令 | 说明 |
 |---|---|
-| `webaiapi start` | 启动服务（前台运行，Ctrl-C 退出） |
+| `webaiapi start` | 启动服务（前台运行，Ctrl-C 退出）；**已在运行会先停掉旧进程**再启动 |
 | `webaiapi doctor` | 自检：Node / Firefox / 凭证 / 端口 |
 | `webaiapi stop` | 停止后台启动的服务（读 `start` 写的 PID 文件；`--force` 强杀） |
 | `webaiapi model` | **可用模型 id + 配置建议**（配客户端前先看它；`--json` 输出机器可读） |
@@ -185,7 +185,12 @@ CHATGLM_MAIN_ACCOUNT=acc2 webaiapi start
 | `AUTH_DIR` | `~/.ai-api/auth` | 凭证目录 |
 | `LOG_DIR` | `logs` | 运行日志与 API 记录目录 |
 | `CHATGLM_MAIN_ACCOUNT` | 随机 | 钉死主通道账号 |
-| `BROWSER_HEADLESS` | 见实现 | `true` 时无头运行（服务器部署用） |
+| `BROWSER_HEADLESS` | `false` | 默认**有头**（更不容易被风控）；无 `DISPLAY` 时自动用 Xvfb，服务器/容器要无头就设 `true` |
+| `BROWSER_HIDDEN_WINDOW` | `true` | 有头但**不弹窗**：另起专用 Xvfb 虚拟显示；设 `false` 才用桌面显示（排查用） |
+| `BROWSER_PROFILE_DIR` | `~/.ai-api/browser/profile` | 浏览器档案（**登录与运行共用**）：保留所有站点登录态 / localStorage |
+| `BROWSER_RUNTIME_PROFILE_DIR` | 同上 | 运行期档案；默认与 `BROWSER_PROFILE_DIR` 相同，留空 = 每次临时 context |
+| `BROWSER_RUNTIME_PROFILE_DIR` | `~/.ai-api/browser/runtime-profile` | 运行期持久化档案（固定设备指纹）；留空 = 每次临时 context |
+| `BROWSER_HUMANIZE` | `true` | 拟人化节奏：随机打字间隔、发送前停顿、鼠标移动 |
 | `WEBAIAPI_SKIP_BROWSER_INSTALL` | — | 设 1 跳过安装期的浏览器下载 |
 | `ACCOUNT_COOLDOWN_SECONDS` | `120` | 被限流后的基础冷却秒数（连续命中按 2 倍退避） |
 | `ACCOUNT_COOLDOWN_MAX_SECONDS` | `3600` | 软冷却退避封顶 |

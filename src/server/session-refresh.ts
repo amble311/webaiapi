@@ -34,7 +34,7 @@ import {
   PLATFORM_LOGIN_URLS,
   PLATFORMS_WITH_PROVIDER,
 } from '../browser/platforms.js';
-import { wasAccountUsedRecently } from '../browser/manager.js';
+import { resolveHeadlessMode, wasAccountUsedRecently } from '../browser/manager.js';
 import { fetchAccountInfo } from '../browser/auth-capture.js';
 
 /**
@@ -199,7 +199,10 @@ export async function refreshIdleSessions(
   const batchStartedAt = Date.now();
   let browser: Browser | null = null;
   try {
-    browser = await firefox.launch({ headless: true });
+    /* 保鲜浏览器与服务共用同一套「有头/无头」判定（2026-11-30）：
+     * 保鲜时如果换了无头指纹，等于同一账号在另一台设备上登录，反而更容易被风控。 */
+    const { headless } = await resolveHeadlessMode();
+    browser = await firefox.launch({ headless });
 
     const targets = options.platforms ?? PLATFORMS_WITH_PROVIDER;
     for (const platform of targets) {

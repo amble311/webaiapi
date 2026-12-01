@@ -57,9 +57,18 @@ describe('looksLoggedIn —— 「登录是否完成」的判据', () => {
     ).toBe(false);
   });
 
-  it('其他平台：拿到 bearer 就算（identify 走 bearer 前缀）', () => {
-    expect(looksLoggedIn('deepseek', { bearer: 'abc123def456ghi789' })).toBe(true);
+  it('⭐ deepseek：只有 bearer、没拿到用户身份 → **不算登录**（2026-11-30 存成游客会话的事故）', () => {
+    expect(looksLoggedIn('deepseek', { bearer: 'abc123def456ghi789' })).toBe(false);
     expect(looksLoggedIn('deepseek', {})).toBe(false);
+  });
+
+  it('deepseek：拿到真实用户身份（account_info）→ 登录成功', () => {
+    expect(
+      looksLoggedIn('deepseek', {
+        bearer: 'abc123def456ghi789',
+        account_info: { identifier: 'uid_1', label: '徐崇夏' },
+      }),
+    ).toBe(true);
   });
 });
 

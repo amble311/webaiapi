@@ -32,7 +32,29 @@ export interface Settings {
   apiPort: number;
   apiPrefix: string;
 
+  /**
+   * 是否用**无头**浏览器跑。
+   *
+   * ⚠️ 2026-11-30 改默认值为 `false`（有头）：无头本身是最容易被风控扣分的信号，
+   * 而且「登录时有头、跑任务无头」等于同一账号看到两台不同设备。
+   *
+   * 没有 `DISPLAY` 时不会直接失败：`browser/xvfb.ts` 会自动拉起 Xvfb 提供一个
+   * 虚拟显示（仍然是有头模式，只是没有物理屏幕）；Xvfb 也不可用才退回无头。
+   * 服务器/容器里想强制无头就显式设 `BROWSER_HEADLESS=true`。
+   */
   browserHeadless: boolean;
+
+  /**
+   * 有头模式下是否把窗口**藏起来**（默认 `true`）。
+   *
+   * 做法不是「无头」，而是**另起一个专用 Xvfb 虚拟显示**：Firefox 仍然以 headed
+   * 启动（`screen` / 渲染管线都是真的），但窗口只存在于 `:99` 这类虚拟屏上，
+   * 用户桌面上看不到它弹出来。
+   *
+   * 设 `false` = 直接用桌面 `DISPLAY`（能看到它点哪、卡在哪，本地排查时用）。
+   */
+  browserHiddenWindow: boolean;
+
   browserTimeout: number;
 
   requestTimeout: number;
@@ -69,6 +91,9 @@ export interface Settings {
    * ⚠️ 为什么需要（2026-10-19 用户实测）：ChatGPT 走 **Google 登录** —— 每次都开**空白**
    * 浏览器就等于每次都要先登 Google，再登 ChatGPT ✗。持久化档案把这些登录态保留下来，
    * 一次登录长期有效。空字符串 = 每次都开空白档案（旧行为）。
+   *
+   * ⚠️ 2026-11-30：**与运行期共用同一个目录**（默认都是 `~/.ai-api/browser/profile`）——
+   * 登录时建立的 Google/平台状态，服务启动时直接沿用，而不是换一台设备重来。
    */
   /**
    * 浏览器（Playwright）使用的**代理**，如 `http://127.0.0.1:10808`。
@@ -84,6 +109,21 @@ export interface Settings {
   browserProxy: string;
 
   browserProfileDir: string;
+
+  /**
+   * 运行期（`webaiapi start` 起的服务）使用的**持久化浏览器档案**目录。
+   *
+   * 默认与 {@link browserProfileDir} **相同** → 登录与运行是同一个浏览器，
+   * 带着所有站点（含 Google）的登录态、localStorage、IndexedDB 启动。
+   * 留空 = 每次开全新临时 context（指纹每次都变，最容易被判定为自动化）。
+   */
+  browserRuntimeProfileDir: string;
+
+  /**
+   * 是否启用「拟人化」操作节奏：随机打字间隔、发送前停顿、鼠标移动。
+   * 默认开；只有排查问题时才建议关（关掉后是 0ms 的机器节奏）。
+   */
+  browserHumanize: boolean;
 
   /**
    * 连**用户已安装的 Chrome** 做登录（CDP 端点，如 `http://127.0.0.1:9222`）。
@@ -152,6 +192,7 @@ const ENV_KEYS: Record<string, keyof Settings> = {
   API_PORT: 'apiPort',
   API_PREFIX: 'apiPrefix',
   BROWSER_HEADLESS: 'browserHeadless',
+  BROWSER_HIDDEN_WINDOW: 'browserHiddenWindow',
   BROWSER_TIMEOUT: 'browserTimeout',
   REQUEST_TIMEOUT: 'requestTimeout',
   LOG_LEVEL: 'logLevel',
@@ -163,6 +204,8 @@ const ENV_KEYS: Record<string, keyof Settings> = {
   LOGIN_BROWSER: 'loginBrowser',
   BROWSER_PROXY: 'browserProxy',
   BROWSER_PROFILE_DIR: 'browserProfileDir',
+  BROWSER_RUNTIME_PROFILE_DIR: 'browserRuntimeProfileDir',
+  BROWSER_HUMANIZE: 'browserHumanize',
   BROWSER_CDP_ENDPOINT: 'browserCdpEndpoint',
   API_KEYS: 'apiKeys',
   API_KEY_REQUIRED: 'apiKeyRequired',
@@ -207,7 +250,8 @@ const DEFAULTS: Settings = {
   apiPort: 8631,
   apiPrefix: '/v1',
 
-  browserHeadless: true,
+  browserHeadless: false,
+  browserHiddenWindow: true,
   browserTimeout: 60,
 
   requestTimeout: 300,
@@ -221,7 +265,11 @@ const DEFAULTS: Settings = {
   toolRoundHardLimit: 150,
   loginBrowser: 'firefox',
   browserProxy: '',
-  browserProfileDir: '~/.ai-api/browser/login-profile',
+  browserProfileDir: '~/.ai-api/browser/profile',
+  // ⚠️ 与登录档案**同一个目录**（2026-11-30）：登录时的 Google/平台状态，
+  // 运行期直接沿用 —— 否则「登录看到的」和「跑任务用的」是两台不同设备。
+  browserRuntimeProfileDir: '~/.ai-api/browser/profile',
+  browserHumanize: true,
   browserCdpEndpoint: '',
   apiKeys: '',
   apiKeyRequired: false,

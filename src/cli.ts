@@ -123,7 +123,7 @@ webaiapi —— 把 AI 聊天网页包装成 OpenAI 兼容接口
   webaiapi status                                 运行状态（模型路由 / 辅助通道 / 请求池）
   webaiapi health                                 健康检查（各平台登录状态）
   webaiapi doctor                                 自检（Node / Firefox / 凭证 / 端口）
-  webaiapi start                                  启动服务（前台运行，Ctrl-C 退出）
+  webaiapi start                                  启动服务（前台运行；已在跑会先停掉旧进程）
   webaiapi --help
   webaiapi --version
 
@@ -389,6 +389,77 @@ async function cmdStop(flags: Record<string, string | boolean>): Promise<number>
   removePidFile();
   console.log(stillAlive ? `⚠️ PID ${pid} 仍在运行，请手动检查` : '✓ 已强制停止');
   return stillAlive ? 1 : 0;
+}
+
+/**
+ * `webaiapi start` 的前置动作：**如果已经有服务在跑，就先停掉它**。
+ *
+ * 为什么放在 CLI 而不是 `startServer()`：`startServer()` 只负责「起一个服务」，
+ * 它不可能也不该去杀别的进程；「先清场」是命令行的职责。
+ *
+ * 规则（安全优先）：
+ * - PID 文件里的进程已死 → 只清理陈旧文件；
+ * - 进程活着但命令行走样（pid 复用）→ **拒绝自动杀**，让人工确认（`stop --force`）；
+ * - 正常情况 → SIGTERM 优雅停止（等服务自己收尾），15s 不退再 SIGKILL。
+ *
+ * @returns 0 = 可以继续启动；非 0 = 启动应中止
+ */
+async function stopPreviousBeforeStart(): Promise<number> {
+  const { readPidFile, removePidFile, isProcessAlive, processCommandLine, looksLikeOurService } =
+    await import('./server/pidfile.js');
+
+  const pid = readPidFile();
+  if (!pid) return 0;
+
+  if (!isProcessAlive(pid)) {
+    removePidFile();
+    return 0;
+  }
+
+  const cmdline = processCommandLine(pid);
+  if (cmdline && !looksLikeOurService(cmdline)) {
+    console.error('⚠️ PID 文件指向的进程看起来不是 webaiapi：');
+    console.error(`   ${cmdline.slice(0, 160)}`);
+    console.error('   已拒绝自动停止（避免 pid 复用误杀）。确认后手动执行 `webaiapi stop --force`。');
+    return 1;
+  }
+
+  const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+  console.log(`检测到已有服务在运行（PID ${pid}）→ 先停止它，再启动新的`);
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch (error) {
+    console.error(`发送 SIGTERM 失败: ${String(error)}`);
+    return 1;
+  }
+
+  // 优雅停止：等它自己关浏览器 / 落盘账号状态 / 关 Xvfb
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    await sleep(300);
+    if (!isProcessAlive(pid)) {
+      removePidFile();
+      console.log('✓ 旧进程已停止');
+      return 0;
+    }
+  }
+
+  console.log('旧进程 15s 内没有退出 → 强制结束（SIGKILL）');
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch (error) {
+    console.error(`发送 SIGKILL 失败: ${String(error)}`);
+    return 1;
+  }
+  await sleep(600);
+  if (isProcessAlive(pid)) {
+    console.error(`⚠️ PID ${pid} 仍在运行，请手动检查后再启动`);
+    return 1;
+  }
+  removePidFile();
+  console.log('✓ 旧进程已强制停止');
+  return 0;
 }
 
 async function cmdModel(flags: Record<string, string | boolean>): Promise<number> {
@@ -809,6 +880,12 @@ export async function runCli(argv: ReadonlyArray<string> = process.argv): Promis
     }
 
     case 'start': {
+      /* 已经在跑就先停旧的：否则同一个端口 / 同一个浏览器档案会互相打架，
+       * 用户看到的是「端口被占用」或「档案被锁」，还得自己 ps 找进程。
+       * （2026-11-30 用户要求：start 自己负责清场，别再开多份。） */
+      const stopped = await stopPreviousBeforeStart();
+      if (stopped !== 0) return stopped;
+
       const { startServer } = await import('./server/app.js');
       // startServer 返回退出码（0 正常 / 1 启动失败，如端口被占用）——
       // 不能忽略它，否则失败时 CLI 仍以 0 退出，脚本会误判成功

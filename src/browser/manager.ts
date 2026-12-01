@@ -29,9 +29,12 @@ import { dirname } from 'node:path';
 
 import type { Browser, BrowserContext, Page } from 'playwright';
 
-import { settings } from '../config.js';
+import { expandHome, settings } from '../config.js';
 import { logger } from '../log/logger.js';
+import { humanPause } from './human.js';
 import { iife } from './js-eval.js';
+import { clearStaleProfileLock } from './profile-lock.js';
+import { ensureDisplay, hasDisplay, hasXvfb } from './xvfb.js';
 import {
   emptyBreaker,
   isBreakerOpen,
@@ -761,6 +764,82 @@ export interface SharedBrowser {
   page: Page;
 }
 
+/** 显示方案（纯函数结果，便于单测）。 */
+export interface DisplayPlan {
+  headless: boolean;
+  /** 是否**无视桌面 DISPLAY**，另起一个专用 Xvfb（窗口对用户不可见）。 */
+  preferOwnDisplay: boolean;
+  reason: string;
+}
+
+/**
+ * 纯函数：决定「无头 / 用桌面显示 / 起专用隐藏显示」。
+ *
+ * ⚠️ 为什么「有头 + 隐藏」要另起 Xvfb，而不是直接无头：
+ * 无头会改变 `screen` / WebGL / 字体度量（平台可直接据此判定自动化）；
+ * 而 headed + 专用虚拟屏，浏览器看到的是一个**正常显示**，只是用户桌面上看不到窗口。
+ */
+export function planDisplayMode(input: {
+  headlessRequested: boolean;
+  hiddenWindow: boolean;
+  hasDesktopDisplay: boolean;
+  hasXvfbBinary: boolean;
+}): DisplayPlan {
+  if (input.headlessRequested) {
+    return { headless: true, preferOwnDisplay: false, reason: 'BROWSER_HEADLESS=true' };
+  }
+  if (input.hiddenWindow && input.hasXvfbBinary) {
+    return { headless: false, preferOwnDisplay: true, reason: '有头 + 隐藏（专用 Xvfb）' };
+  }
+  if (input.hasDesktopDisplay) {
+    return {
+      headless: false,
+      preferOwnDisplay: false,
+      reason: input.hiddenWindow ? '未装 Xvfb，只能用桌面显示（窗口可见）' : '使用桌面显示',
+    };
+  }
+  if (input.hasXvfbBinary) {
+    return { headless: false, preferOwnDisplay: true, reason: '没有桌面显示 → 用 Xvfb' };
+  }
+  return { headless: true, preferOwnDisplay: false, reason: '没有可用显示 → 退回无头' };
+}
+
+/**
+ * 决定这次用不用无头、以及用哪个 `DISPLAY`。
+ *
+ * 默认策略（2026-11-30）：**有头但隐藏** —— 另起专用 Xvfb，窗口不弹到用户桌面。
+ * 想看窗口就设 `BROWSER_HIDDEN_WINDOW=false`；服务器要无头就设 `BROWSER_HEADLESS=true`。
+ */
+export async function resolveHeadlessMode(): Promise<{
+  headless: boolean;
+  display: string | null;
+}> {
+  const plan = planDisplayMode({
+    headlessRequested: settings.browserHeadless,
+    hiddenWindow: settings.browserHiddenWindow,
+    hasDesktopDisplay: hasDisplay(),
+    hasXvfbBinary: hasXvfb(),
+  });
+
+  if (plan.headless) {
+    logger.info(`浏览器显示方案：无头（${plan.reason}）`);
+    return { headless: true, display: process.env['DISPLAY'] ?? null };
+  }
+
+  let display = await ensureDisplay({ preferOwn: plan.preferOwnDisplay });
+  if (!display && plan.preferOwnDisplay) {
+    logger.warn(`专用显示启动失败（${plan.reason}）→ 退回桌面显示`);
+    display = await ensureDisplay();
+  }
+  if (!display) {
+    logger.warn('没有可用显示 → 退回无头（拟真度下降）');
+    return { headless: true, display: null };
+  }
+
+  logger.info(`浏览器显示方案：有头 / ${plan.reason} / DISPLAY=${display}`);
+  return { headless: false, display };
+}
+
 /**
  * 获取或创建共享的 Playwright Firefox 实例。
  *
@@ -795,14 +874,12 @@ export async function getBrowser(): Promise<SharedBrowser> {
     // 建新实例前清掉「父进程已是 init」的残留进程（服务重启留下的纯垃圾）
     sweepOrphanBrowsers();
 
-    const headless = settings.browserHeadless;
-    if (!headless && !process.env['DISPLAY']) {
-      logger.warn(
-        'BROWSER_HEADLESS=false 但环境里没有 DISPLAY —— ' +
-          '无 X 显示时 Firefox 会启动失败，请检查运行服务的环境变量',
-      );
-    }
-    logger.info(`启动 Playwright Firefox: ${headless ? '无头(headless)' : '可见(headed)'}`);
+    const { headless, display } = await resolveHeadlessMode();
+    logger.info(
+      `启动 Playwright Firefox: ${
+        headless ? '无头(headless)' : `有头(headed, DISPLAY=${display ?? '?'})`
+      }`,
+    );
 
     try {
       const { firefox } = await import('playwright');
@@ -811,23 +888,49 @@ export async function getBrowser(): Promise<SharedBrowser> {
        * ChatGPT 退化到离线模式（`local-chatgpt:` 本地会话、后端 404、永远没回答）✗。
        * 表现：「网页里手动发消息正常，自动化发的永远不回复」。 */
       const proxy = resolveBrowserProxy();
-      browser = await firefox.launch({
+      const launchOptions = {
         headless,
         slowMo: 0,
         ...(proxy ? { proxy: { server: proxy } } : {}),
-      });
+      };
       if (proxy) logger.info(`浏览器代理: ${proxy}`);
       else logger.warn('浏览器未使用代理（若 chatgpt.com 需要代理，后端请求会全部失败）');
 
-      context = await browser.newContext({
-        viewport: { width: 1920, height: 1080 },
-        userAgent:
-          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 ' +
-          '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        locale: 'zh-CN',
-      });
+      const viewport = { width: 1920, height: 1080 };
+      /* ⚠️ **不再伪装 UA**（2026-11-30）：引擎是 Firefox 却报 Chrome/120，
+       * `mozInnerScreenX` / `-moz-` CSS / `InstallTrigger` 随便一测就穿 ——
+       * UA 与引擎矛盾比「就是 Firefox」更容易被判定为自动化。 */
+      const profileDir = settings.browserRuntimeProfileDir
+        ? expandHome(settings.browserRuntimeProfileDir)
+        : '';
 
-      page = await context.newPage();
+      if (profileDir) {
+        /* **持久化档案**：设备指纹 / localStorage / IndexedDB 跨重启保留。
+         * 否则每次重启都是「新设备 + 新指纹」只靠注入 cookie 恢复登录，
+         * 对平台风控来说就是同一账号天天换机器。 */
+        mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+        /* 上次进程退出时 Firefox 可能没来得及删锁（实测），不清理会导致
+         * 「Failed to launch the browser process」却只给一行截断日志。 */
+        if (clearStaleProfileLock(profileDir)) {
+          logger.warn(`清理了陈旧的浏览器档案锁（上次进程已退出但锁还在）: ${profileDir}`);
+        }
+        context = await firefox.launchPersistentContext(profileDir, {
+          ...launchOptions,
+          viewport,
+          locale: 'zh-CN',
+        });
+        const derived = context.browser();
+        if (!derived) throw new Error('持久化上下文没有返回 browser 实例');
+        browser = derived;
+        page = context.pages()[0] ?? (await context.newPage());
+        logger.info(`浏览器使用持久化档案: ${profileDir}`);
+      } else {
+        // 留空 = 旧行为（临时 context，指纹每次都变），仅供排查问题
+        browser = await firefox.launch(launchOptions);
+        context = await browser.newContext({ viewport, locale: 'zh-CN' });
+        page = await context.newPage();
+        logger.warn('BROWSER_RUNTIME_PROFILE_DIR 为空 → 使用临时档案（每次重启指纹都会变）');
+      }
 
       await page.addInitScript({ content: STEALTH_JS });
       await page.addInitScript({ content: SSE_CAPTURE_JS });
@@ -961,6 +1064,9 @@ export async function navigateTo(url: string, timeout = 60000): Promise<void> {
   try {
     await target.goto(url, { timeout, waitUntil: 'networkidle' });
     logger.info(`已导航到: ${url}`);
+    /* 页面刚 idle 就立刻输入/点击是机器节奏；真人会先看一眼再动手。
+     * 这里的停顿也顺带避开「SPA 还在挂载、输入框 DOM 尚未稳定」的竞态。 */
+    if (settings.browserHumanize) await humanPause(250, 900);
   } catch (error) {
     logger.error(`导航失败: ${String(error)}`);
     throw error;

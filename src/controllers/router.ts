@@ -27,6 +27,7 @@ import {
   isAccountAvailable,
   isAccountBreakerOpen,
   isAccountBusy,
+  markAccountFailureHard,
   setAccountRole,
 } from '../browser/manager.js';
 import {
@@ -186,6 +187,14 @@ export class ModelRouter {
   /** 运行中惰性重扫辅助通道的最小间隔（秒）：登录完第二个账号后**免重启**。 */
   private static readonly AUX_RESCAN_INTERVAL = 30;
 
+  /**
+   * 登录态失效的账号先「关」多久（秒）。
+   *
+   * 不设永久：用户重新登录后，最多等这么久就自动恢复尝试（否则一次失效 + 重启
+   * 会把一个已经救回来的账号永久挡住，2026-11-30 就踩过）。
+   */
+  private static readonly SESSION_DEAD_COOLDOWN_SECONDS = 600;
+
   constructor(options: { verbose?: boolean } = {}) {
     this.registerProviders();
     this.setupAuxChannels(options.verbose ?? true);
@@ -212,8 +221,13 @@ export class ModelRouter {
 
     let usable: string[] = [];
     try {
+      /* ⚠️ 跳过「已知不可用」的账号（冷却 / 熔断，来自落盘状态）：
+       * 否则重启后随机挑到一个刚被判失效的账号，用户会看到「刚登录又失效」
+       * （2026-11-30 事故）。 */
       usable = listAccounts(platform).filter(
-        (acc) => (loadAuth(platform, { accountId: acc })?.cookies?.length ?? 0) > 0,
+        (acc) =>
+          (loadAuth(platform, { accountId: acc })?.cookies?.length ?? 0) > 0 &&
+          isAccountAvailable(platform, acc),
       );
     } catch (error) {
       logger.warn(`[main] 枚举 ${platform} 账号失败: ${String(error)}`);
@@ -569,6 +583,81 @@ export class ModelRouter {
    *
    * @throws {ModelNotFoundError} 模型不可用 / 凭证失效
    */
+  /**
+   * 主账号登录态失效时，在**同平台内**换一个还能用的账号。
+   *
+   * 为什么要做（2026-11-30 真实事故）：用户刚重登了 deepseek 的 A 账号，
+   * 服务重启后 `pickRandomMainAccount()` 随机挑中了**另一个已失效的** B 账号 →
+   * 整个平台 503，用户看到的是「刚登完又失效了」。
+   *
+   * 规则：
+   * - 只换**账号**、不跨平台（指定 `model=<平台>` 就只走这个平台）；
+   * - 换成功后把旧账号硬冷却一段时间（避免每个请求都去撞一次），
+   *   重新登录后最多这么久自动恢复；
+   * - 目标账号若正被辅助通道占用，先撤销辅助通道（一个账号不能同时服务两个角色）。
+   *
+   * @returns 换成功后的 provider；没有任何账号可用时返回 null
+   */
+  private async switchToUsableAccount(
+    platform: string,
+    current: BaseProvider,
+  ): Promise<BaseProvider | null> {
+    const factory = PROVIDER_FACTORIES[platform];
+    if (!factory) return null;
+
+    const currentAcc = current.getAccountId();
+    let accounts: string[] = [];
+    try {
+      accounts = listAccounts(platform);
+    } catch {
+      accounts = [];
+    }
+
+    for (const acc of accounts) {
+      if (!acc || acc === currentAcc) continue;
+
+      let candidate: BaseProvider;
+      try {
+        candidate = factory(acc);
+      } catch {
+        continue;
+      }
+
+      let ok = false;
+      try {
+        ok = await candidate.checkLoginStatus();
+      } catch {
+        ok = false;
+      }
+      if (!ok) continue;
+
+      // 目标账号若正被辅助通道使用 → 撤销辅助通道，否则同一账号被两边同时用
+      const auxAcc = this.auxProviders.get(platform)?.getAccountId();
+      if (auxAcc && auxAcc === acc) {
+        logger.warn(`[main] 目标账号 ${acc} 正被辅助通道使用 → 撤销该辅助通道`);
+        clearAccountRole(platform, acc, 'aux');
+        this.auxProviders.delete(platform);
+      }
+
+      this.providers.set(platform, candidate);
+      if (currentAcc) {
+        clearAccountRole(platform, currentAcc, 'main');
+        markAccountFailureHard(platform, currentAcc, {
+          seconds: ModelRouter.SESSION_DEAD_COOLDOWN_SECONDS,
+          reason: 'session_dead',
+        });
+      }
+      setAccountRole(platform, acc, 'main');
+
+      logger.warn(
+        `[main] ${platform} 主账号 ${currentAcc || '(未知)'} 登录态失效 → 自动切换到 ${acc}`,
+      );
+      return candidate;
+    }
+
+    return null;
+  }
+
   async getProvider(model: string): Promise<BaseProvider> {
     if (!this.isModelAvailable(model)) {
       throw new ModelNotFoundError(model);
@@ -587,17 +676,23 @@ export class ModelRouter {
 
       // 检查登录状态。注意 `checkLoginStatus()` 失败只作为**错误**抛出，
       // 不参与 mix 候选排序（见 getMixCandidates 的说明）。
+      let usable = false;
       try {
-        const usable = await provider.checkLoginStatus();
-        if (!usable) {
-          /* ⚠️ 用户规则（2026-10-17）：「用户指定模型类型时，如果该平台没有一个连接成功的，
-           * 则返回错误提醒并停止对话」—— 这里**必须报明确错误**（不再笼统说「模型不存在」），
-           * 也**不做跨平台故障转移**（指定了平台就只走这个平台）。 */
-          throw new PlatformUnavailableError(model, ModelRouter.unavailableMessage(model));
-        }
+        usable = await provider.checkLoginStatus();
       } catch (error) {
-        if (error instanceof ModelNotFoundError || error instanceof PlatformUnavailableError) throw error;
+        // 探测本身抛错 ≠ 账号不可用：按「不知道」放行（避免一次网络抖动就整平台 503）
         logger.warn(`检查 ${model} 登录状态失败: ${String(error)}`);
+        usable = true;
+      }
+
+      if (!usable) {
+        /* ⚠️ 用户规则（2026-10-17）：「用户指定模型类型时，如果该平台没有一个连接成功的，
+         * 则返回错误提醒并停止对话」—— 指定平台时**不跨平台**，但**同平台换账号**必须做：
+         * 主账号会话失效（deepseek 的 40003）不代表别的账号也不行
+         * （2026-11-30 事故：刚重登的账号可用，服务却随机挑中了另一个已失效的账号 → 整平台 503）。 */
+        const switched = await this.switchToUsableAccount(model, provider);
+        if (switched) return switched;
+        throw new PlatformUnavailableError(model, ModelRouter.unavailableMessage(model));
       }
 
       return provider;
@@ -613,17 +708,23 @@ export class ModelRouter {
       throw new ModelNotFoundError(model);
     }
 
+    let usable = false;
     try {
-      const usable = await provider.checkLoginStatus();
-      if (!usable) {
-        throw new PlatformUnavailableError(
-          providerName,
-          ModelRouter.unavailableMessage(providerName),
-        );
-      }
+      usable = await provider.checkLoginStatus();
     } catch (error) {
-      if (error instanceof ModelNotFoundError || error instanceof PlatformUnavailableError) throw error;
+      // 探测抛错 ≠ 账号不可用：按「不知道」放行
       logger.warn(`检查 ${model} 登录状态失败: ${String(error)}`);
+      usable = true;
+    }
+
+    if (!usable) {
+      // 同平台换账号（不跨平台）——见 switchToUsableAccount 的说明
+      const switched = await this.switchToUsableAccount(providerName, provider);
+      if (switched) return switched;
+      throw new PlatformUnavailableError(
+        providerName,
+        ModelRouter.unavailableMessage(providerName),
+      );
     }
 
     return provider;
