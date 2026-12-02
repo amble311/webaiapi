@@ -59,6 +59,9 @@ let archiveCleanupTimer: NodeJS.Timeout | null = null;
 /** 槽位状态（cookie + localStorage）周期落盘的定时器。 */
 let slotStateFlushTimer: NodeJS.Timeout | null = null;
 
+/** 「保活」定时器：周期性把各账号页面碰一次，避免闲置过期。 */
+let keepWarmTimer: NodeJS.Timeout | null = null;
+
 /**
  * 初始化 API Key 管理器。
  *
@@ -388,23 +391,35 @@ export async function startServer(): Promise<number> {
    * 每 24 小时把**未在使用**的已登录账号刷新一次（探测登录态 → 写回最新 cookie/token）。
    * ⚠️ 正在被主/辅通道持有的账号一律跳过 —— 同一账号两处同时用会互相顶掉会话。
    * 定时器随服务停止而终止（`shutdown` 里 stop）。 */
-  startSessionRefreshLoop({ isInUse: () => getModelRouter().getInUseAccounts() });
+  /* ⚠️ 2026-12-01：默认**关闭**旧的「会话保鲜」—— 它另开一个浏览器把每个账号登录一遍，
+   * 对平台来说等于同一账号两台设备，很可能把正在用的会话踢掉。
+   * 现在改为下面这套「预热 + 保活」：同一个浏览器、同一批页面一直开着。
+   * 需要旧行为时设 SESSION_REFRESH_ENABLED=true。 */
+  if (settings.sessionRefreshEnabled) {
+    startSessionRefreshLoop({ isInUse: () => getModelRouter().getInUseAccounts() });
+  } else {
+    logger.info('[refresh] 会话保鲜已禁用（SESSION_REFRESH_ENABLED=false）→ 改用预热+保活');
+  }
 
-  /* 预热需要「开页面等水合」的 provider（目前是 chatgpt：水合 30~90s）。
-   * 后台异步做，不阻塞启动 —— 这样用户第一次发消息时页面已经热了。 */
-  setTimeout(() => {
-    void (async () => {
-      const providers = getModelRouter().getAllProviders();
-      for (const [model, provider] of providers) {
-        if (model !== 'chatgpt') continue;
-        try {
-          await provider.warmup();
-        } catch (error) {
-          logger.warn(`[warmup] ${model} 预热失败: ${String(error).slice(0, 120)}`);
-        }
-      }
-    })();
-  }, 3000).unref?.();
+  /* 预热所有账号池实例：按槽位顺序把每个 (平台, 账号) 的页面开起来并保持。
+   * 后台异步、不阻塞启动；**首个请求会等它跑完**（`getProvider` 里 await），
+   * 避免预热和请求同时操作同一个页面（2026-12-01 实测会互相顶掉）。 */
+  getModelRouter().beginStartupWarmup(3000);
+
+  /* 保活：每 N 分钟把页面再"碰"一次（页面还活着就只做一次确认，必要时重载）。
+   * 这样会话不会因为闲置而过期，也不需要「另开浏览器重新登录」。 */
+  if (settings.keepWarmMinutes > 0) {
+    keepWarmTimer = setInterval(
+      () => {
+        void getModelRouter()
+          .warmUpAll()
+          .catch((error) => logger.debug(`[warmup] 周期保活失败: ${errorMessage(error)}`));
+      },
+      settings.keepWarmMinutes * 60_000,
+    );
+    keepWarmTimer.unref?.();
+    logger.info(`[warmup] 保活已启用：每 ${settings.keepWarmMinutes} 分钟确认一次页面仍可用`);
+  }
 
   // ===== 优雅关闭 =====
   const shutdown = async (signal: string): Promise<void> => {
@@ -425,6 +440,10 @@ export async function startServer(): Promise<number> {
     if (slotStateFlushTimer) {
       clearInterval(slotStateFlushTimer);
       slotStateFlushTimer = null;
+    }
+    if (keepWarmTimer) {
+      clearInterval(keepWarmTimer);
+      keepWarmTimer = null;
     }
     stopSessionRefreshLoop();
     await waitForBackgroundTasks();

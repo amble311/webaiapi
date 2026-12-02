@@ -570,6 +570,7 @@ export async function disposeChannel(channelKey: string): Promise<void> {
   const ctx = channelContexts.get(channelKey);
   channelContexts.delete(channelKey);
   channelPages.delete(channelKey);
+  platformPages.delete(channelKey);
 
   if (ctx) {
     try {
@@ -673,6 +674,74 @@ async function injectPageScriptsIntoContext(ctx: BrowserContext): Promise<void> 
 }
 
 /* ------------------------------------------------------------------ */
+/* 每个平台一个独立页面（替代共享 page）                               */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 取某个平台的**专属页面**（独立 context，与其它平台完全隔离）。
+ *
+ * 为什么不再共用一个 page（2026-12-01 实测）：三个平台轮流用同一个页面时，
+ * 任何一方导航（预热 / 登录检查 / 建新对话）都会把页面从别人脚下抽走，
+ * 表现为「找不到输入框 / 网页结构异常」，而登录流程单开浏览器所以一切正常。
+ *
+ * 每个平台一个 context 后：
+ * - 预热、保活、请求各用各的页面，互不影响；
+ * - cookie 天然按域名隔离（跨平台本来就不共享）；
+ * - 状态用 `storageState` 落盘（与槽位同一套）。
+ */
+const platformPages = new Map<string, Page>();
+
+/** 平台页面的通道 key（同时用于状态落盘文件名）。 */
+export function platformPageKey(platform: string): string {
+  return `platform:${platform}`;
+}
+
+/** 取（或创建）平台专属页面；accountId 用于注入该账号的 cookie。 */
+export async function getPlatformPage(platform: string, accountId: string): Promise<Page> {
+  const key = platformPageKey(platform);
+  const cached = platformPages.get(key);
+  if (cached) {
+    try {
+      if (!cached.isClosed()) return cached;
+    } catch {
+      // 句柄失效 → 重建
+    }
+  }
+  await disposeChannel(key);
+
+  const shared = await getBrowser();
+  const statePath = channelStatePath(key);
+  /* 恢复上次状态：chatglm 的登录态依赖 localStorage/cookie 的组合，
+   * 只注入凭证文件的 cookie 会被判成访客（实测）。 */
+  const hasState = Boolean(statePath) && existsSync(statePath);
+  const ctx = await shared.browser.newContext(hasState ? { storageState: statePath } : {});
+
+  try {
+    await injectPageScriptsIntoContext(ctx);
+  } catch (error) {
+    logger.warn(`平台 ${platform} 注入脚本失败: ${String(error)}`);
+  }
+  // 注入该账号的 cookie（不同平台域名不同，天然隔离）
+  await loadCookies(platform, accountId, ctx).catch(() => false);
+
+  const newPage = await ctx.newPage();
+  channelContexts.set(key, ctx);
+  channelPages.set(key, newPage);
+  platformPages.set(key, newPage);
+  logger.info(
+    `平台页面已创建: ${platform}（独立 context，账号 ${accountId}` +
+      `${hasState ? '，已恢复上次状态' : ''}）`,
+  );
+  return newPage;
+}
+
+/** 释放所有平台页面（浏览器重建时）。 */
+export function clearPlatformPages(): void {
+  for (const key of platformPages.keys()) void disposeChannel(key);
+  platformPages.clear();
+}
+
+/* ------------------------------------------------------------------ */
 /* 孤儿进程清理 / 释放                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -752,6 +821,9 @@ export async function disposeSharedBrowser(): Promise<void> {
       logger.debug(`关闭旧 ${name} 失败（连接已断，可忽略）: ${String(error)}`);
     }
   }
+
+  // 平台页面属于这个浏览器实例，句柄一并作废（重建时重新创建）
+  platformPages.clear();
 
   browser = null;
   context = null;
@@ -1110,11 +1182,21 @@ export async function flushChannelStates(): Promise<void> {
   }
 }
 
-/** 导航到指定 URL（主导航一律等 `networkidle`，见 hard-constraints）。 */
-export async function navigateTo(url: string, timeout = 60000): Promise<void> {
-  const target = getPage();
+/**
+ * 导航到指定 URL（主导航一律等 `networkidle`，见 hard-constraints）。
+ *
+ * @param target 要导航的页面；省略时用共享主页（旧行为）。
+ *   ⚠️ 多平台各自独立页面后，provider **必须**传自己的 page ——
+ *   否则会把别人的页面导航走（2026-12-01 实测：chatglm 跑到 deepseek 页面上）。
+ */
+export async function navigateTo(
+  url: string,
+  timeout = 60000,
+  target?: Page,
+): Promise<void> {
+  const targetPage = target ?? getPage();
   try {
-    await target.goto(url, { timeout, waitUntil: 'networkidle' });
+    await targetPage.goto(url, { timeout, waitUntil: 'networkidle' });
     logger.info(`已导航到: ${url}`);
     /* 页面刚 idle 就立刻输入/点击是机器节奏；真人会先看一眼再动手。
      * 这里的停顿也顺带避开「SPA 还在挂载、输入框 DOM 尚未稳定」的竞态。 */

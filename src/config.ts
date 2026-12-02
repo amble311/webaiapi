@@ -126,6 +126,23 @@ export interface Settings {
   browserHumanize: boolean;
 
   /**
+   * 是否启用「会话保鲜」（`session-refresh`）。
+   *
+   * ⚠️ 2026-12-01 改默认 **false**：它会**另开一个浏览器**把每个账号登录一遍，
+   * 对平台来说等于「同一账号两台设备」，很可能把正在用的会话踢掉
+   * （当天三个平台同时失效，时间点与重启/保鲜吻合）。
+   * 现在改用「预热 + 保活」：同一个浏览器、同一批页面一直开着（见 `keepWarmMinutes`）。
+   */
+  sessionRefreshEnabled: boolean;
+
+  /**
+   * 保活间隔（分钟）：每这么久把各账号的页面再"碰"一次（确保还开着、必要时重载）。
+   *
+   * 0 = 不保活。默认 45 分钟 —— 太频繁本身就像脚本，太稀疏会话会闲置过期。
+   */
+  keepWarmMinutes: number;
+
+  /**
    * **实例槽位**（slot ≥2）的存储状态目录。
    *
    * `#1` 用主档案（持久化 profile）；`#2`、`#3`… 是独立 context，
@@ -216,6 +233,8 @@ const ENV_KEYS: Record<string, keyof Settings> = {
   BROWSER_RUNTIME_PROFILE_DIR: 'browserRuntimeProfileDir',
   BROWSER_HUMANIZE: 'browserHumanize',
   BROWSER_SLOT_STATE_DIR: 'browserSlotStateDir',
+  SESSION_REFRESH_ENABLED: 'sessionRefreshEnabled',
+  KEEP_WARM_MINUTES: 'keepWarmMinutes',
   BROWSER_CDP_ENDPOINT: 'browserCdpEndpoint',
   API_KEYS: 'apiKeys',
   API_KEY_REQUIRED: 'apiKeyRequired',
@@ -281,6 +300,8 @@ const DEFAULTS: Settings = {
   browserRuntimeProfileDir: '~/.ai-api/browser/profile',
   browserHumanize: true,
   browserSlotStateDir: '~/.ai-api/slots',
+  sessionRefreshEnabled: false,
+  keepWarmMinutes: 45,
   browserCdpEndpoint: '',
   apiKeys: '',
   apiKeyRequired: false,

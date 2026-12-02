@@ -153,13 +153,166 @@ export class ModelRouter {
   /**
    * 每个平台的**账号池**（按实例槽位顺序，slot 1 在最前）。
    *
-   * - slot 1：不带 `channelKey`，用共享主页（持久化档案里的登录态）；
-   * - slot ≥2：带 `channelKey = platform:account`，用**独立 context**（cookie 隔离）。
+   * ⚠️ 2026-12-01 回退：目前池里只有**一个**主实例（共享页面）。
+   * 多实例（每个账号一个独立 context）试过但 chatglm 新版首页在新 context 里
+   * 能填字、不认发送，已回退；等 provider 内部彻底改成「操作自己的 page」再做。
    *
-   * 路由在 `getProvider` 里按「不忙 / 可用」挑一个 —— 这样同平台的两个账号
-   * 可以真正并行，而不是排队等同一把锁。
+   * 路由在 `getProvider` 里按「不忙 / 可用」挑一个（池里就一个时等价于原来的单实例）。
    */
   readonly pools = new Map<string, BaseProvider[]>();
+
+  /**
+   * 启动预热是否还在进行 —— **首个请求要等它**。
+   *
+   * 为什么必须等（2026-12-01 实测）：预热和请求共用同一个页面，
+   * 并行时会互相把页面导航走，表现为「网页结构异常 / 找不到输入框」。
+   */
+  private startupWarming = false;
+
+  /** 启动预热整体结束（`mix` 或未知平台要等这个）。 */
+  private startupWarmup: Promise<void> | null = null;
+
+  /**
+   * 单平台闸门：该平台预热跑完就放行**该平台**的请求。
+   *
+   * 为什么不能等整体：平台之间差得离谱 —— 实测 chatglm 11.7s、deepseek 5.5s，
+   * 而 chatgpt 单独要 212s。等整体会把一个 12s 就能服务的 chatglm 请求拖到上限。
+   */
+  private startupBarriers = new Map<string, { promise: Promise<void>; resolve: () => void }>();
+
+  /** 启动预热期间**已经热好**的平台（后续请求不该再排队）。 */
+  private startupWarmedPlatforms = new Set<string>();
+
+  /** 正在等预热的请求数 —— 预热看到它 > 0 就**中止后续步骤**，把页面让出来。 */
+  private pendingRequests = 0;
+
+  /**
+   * 因为有请求要跑，预热**暂停到**这个时间点（毫秒时间戳）。
+   *
+   * ⚠️ 为什么不能只看 `pendingRequests`：请求等到预热放行后，计数马上就减回去了，
+   * 但它**随后还要导航/输入** —— 如果预热这时又去开下一个平台，页面照样被抢走
+   * （2026-12-02 实测：chatglm 请求刚发出去就被 deepseek 预热导航走了）。
+   * 所以放行后给一段静默期，把「请求正在用页面」这件事用时间窗口表达出来。
+   */
+  private warmupYieldUntil = 0;
+
+  /** 放行请求后，预热静默多久（毫秒）。 */
+  private static readonly WARMUP_YIELD_MS = 5 * 60_000;
+
+  /**
+   * 预热**当前这一步**的 promise（null = 没在动页面）。
+   *
+   * 请求即使等到「本平台已热好」，也可能撞上预热正在跑**别的平台**那一步
+   * （同一个页面会被导航走）—— 必须再等这一步收尾。
+   */
+  private warmupStep: Promise<void> | null = null;
+
+  /** 首个请求最多等预热多久（毫秒）。 */
+  private static readonly STARTUP_WARMUP_WAIT_MS = 30_000;
+
+  /**
+   * 启动预热：延迟 `delayMs` 后开始，逐个平台跑，**每个平台跑完就放行该平台的请求**。
+   *
+   * 与周期保活（直接调 `warmUpAll()`）的区别：只有启动这一轮会被请求 await。
+   */
+  beginStartupWarmup(delayMs = 3000): void {
+    this.startupWarming = true;
+    this.startupWarmedPlatforms.clear();
+    this.startupBarriers.clear();
+
+    let markAllDone!: () => void;
+    this.startupWarmup = new Promise<void>((resolve) => {
+      markAllDone = resolve;
+    });
+
+    setTimeout(() => {
+      void this.warmUpAll()
+        .catch((error) => {
+          logger.warn(`[warmup] 启动预热失败: ${String(error).slice(0, 140)}`);
+        })
+        .finally(() => {
+          this.startupWarming = false;
+          for (const barrier of this.startupBarriers.values()) barrier.resolve();
+          this.startupBarriers.clear();
+          markAllDone();
+        });
+    }, delayMs).unref?.();
+  }
+
+  /**
+   * 标记某平台预热完毕，放行在等它的请求（只对启动预热有效）。
+   *
+   * 由 {@link warmUpAll} 在每个平台的循环结束后调用。
+   */
+  settleStartupBarrier(platform: string): void {
+    this.startupWarmedPlatforms.add(platform);
+    const barrier = this.startupBarriers.get(platform);
+    if (barrier) {
+      barrier.resolve();
+      this.startupBarriers.delete(platform);
+    }
+  }
+
+  /**
+   * 等启动预热。
+   *
+   * @param platform 指定时只等**这个平台**（它已热好 / 启动预热已结束则立即放行）；
+   *   不传（`mix`、跨平台）则等整体结束。
+   */
+  async waitForStartupWarmup(platform?: string): Promise<void> {
+    if (!this.startupWarming) return;
+
+    /* ⚠️ 先登记「有请求在等」：预热看到它就不再开始新的一步，
+     * 否则本平台热好后预热会接着去导航别的平台，把页面从请求脚下抢走
+     * （2026-12-02 实测：chatglm 请求刚发出，页面被 deepseek 预热导航走 → 结构异常）。 */
+    this.pendingRequests++;
+    try {
+      await this.awaitStartupWarmup(platform);
+    } finally {
+      this.pendingRequests = Math.max(0, this.pendingRequests - 1);
+      /* 计数减回去之后，请求还要用页面 —— 给预热一个静默期，别紧接着去开下一个平台。 */
+      this.warmupYieldUntil = Date.now() + ModelRouter.WARMUP_YIELD_MS;
+    }
+  }
+
+  /** 真正的等待逻辑（不含计数）。 */
+  private async awaitStartupWarmup(platform?: string): Promise<void> {
+    if (!this.startupWarming) return;
+
+    if (platform && !this.startupWarmedPlatforms.has(platform)) {
+      const existing = this.startupBarriers.get(platform);
+      if (existing) {
+        await this.withWarmupTimeout(existing.promise);
+      } else {
+        let resolve!: () => void;
+        const promise = new Promise<void>((r) => {
+          resolve = r;
+        });
+        this.startupBarriers.set(platform, { promise, resolve });
+        await this.withWarmupTimeout(promise);
+      }
+    } else if (!platform) {
+      if (this.startupWarmup) await this.withWarmupTimeout(this.startupWarmup);
+    }
+
+    /* 本平台已热好也可能撞上「预热正在跑别的平台那一步」→ 等这一步收尾。
+     * 这一步结束后预热会因 `pendingRequests > 0` 而中止，不会再开新的一步。 */
+    const step = this.warmupStep;
+    if (step) await this.withWarmupTimeout(step);
+  }
+
+  /** 等 `promise`，最多 `STARTUP_WARMUP_WAIT_MS`（超时也放行，宁可慢不可卡死）。 */
+  private async withWarmupTimeout(promise: Promise<void>): Promise<void> {
+    let timer: NodeJS.Timeout | null = null;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ModelRouter.STARTUP_WARMUP_WAIT_MS);
+    });
+    try {
+      await Promise.race([promise, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 
   /** 模型名 → Provider 名。 */
   readonly modelToProvider = new Map<string, string>();
@@ -172,24 +325,20 @@ export class ModelRouter {
    */
   readonly auxProviders = new Map<string, BaseProvider>();
 
-  /**
-   * 主通道最近一次使用的平台 —— 辅助通道候选据此**优先同平台**。
-   *
-   * 由 `streamWithFailover` 在每次请求入口调 {@link noteMainPlatform} 更新；
-   * 压缩 / 状态查询等拿不到请求平台的地方直接读它。
-   */
-  private lastMainPlatform: string | null = null;
-
   /** 已启用辅助通道的平台（**只读**，供 `webaiapi model` 与文档展示）。 */
   static auxChannelPlatforms(): readonly string[] {
     return ModelRouter.AUX_CHANNEL_PLATFORMS;
   }
 
-  /** 记录主通道平台（只有真实平台名才记，`mix` 不算）。 */
+  /**
+   * 记录主通道平台（只有真实平台名才记，`mix` 不算）。
+   *
+   * ⚠️ 2026-12-01：辅助通道暂时停用（见 `getAuxCandidates`），这里不再需要保存状态；
+   * 保留方法签名是因为 `streamWithFailover` 仍在调用（将来恢复多实例时会再用上）。
+   */
   noteMainPlatform(platform: string | null | undefined): void {
-    if (platform && (PLATFORM_MODEL_NAMES as readonly string[]).includes(platform)) {
-      this.lastMainPlatform = platform;
-    }
+    if (!platform) return;
+    if (!(PLATFORM_MODEL_NAMES as readonly string[]).includes(platform)) return;
   }
 
   /* ---------------- 辅助通道常量 ---------------- */
@@ -321,15 +470,11 @@ export class ModelRouter {
         logger.warn(`[slot] 创建 ${platform}/${mainAccount} 失败: ${String(error)}`);
       }
 
-      for (const acc of ordered) {
-        if (acc === mainAccount) continue;
-        try {
-          // 非 1 号账号：独立上下文（channelKey）→ cookie 与页面都不与他人共享
-          pool.push(factory(acc, `${platform}:${acc}`));
-        } catch (error) {
-          logger.warn(`[slot] 创建 ${platform}/${acc} 实例失败: ${String(error)}`);
-        }
-      }
+      /* ⚠️ 2026-12-01 回退：**不再为其它账号预建 channelKey 实例**。
+       * 原因：provider 内部有多处使用全局页面（`navigateTo` / `createConversation`），
+       * 通道页面会被主页面抢走（实测 chatglm 通道发消息时跑到 deepseek 页面上）。
+       * 多实例要等这些全局调用改成「按 provider 自己的 page」之后再做。
+       * 现在只保留一个主实例；主账号失效时由 `warmUpAll` 换一个**普通实例**接管。 */
 
       this.pools.set(platform, pool);
       const main = pool[0];
@@ -343,6 +488,114 @@ export class ModelRouter {
       }
     }
     logger.info(`已注册 ${this.providers.size} 个 Browser Provider`);
+  }
+
+  /**
+   * 预热**所有**账号池实例：把每个 (平台, 账号) 的页面打开、导航到位并保持。
+   *
+   * 这是「启动时按 1/2/3 顺序打开实例、之后一直用同一批页面」的实现：
+   * - 与 `session-refresh` 的区别：**不另开浏览器、不重复登录**，
+   *   只是把当前会话的页面开起来，避免第一次请求再等导航/水合，也避免闲置过期；
+   * - 逐个进行（不并发），避免同时打平台；
+   * - 冷却/熔断/在途的账号跳过。
+   */
+  async warmUpAll(): Promise<void> {
+    for (const [platform, pool] of this.pools) {
+      /* 各平台目前**共用同一个页面**（真正的进程级隔离还没做），
+       * 所以预热必须**串行**，并且首个请求要等它跑完（见 beginStartupWarmup）。 */
+      for (const provider of pool) {
+        /* 有请求在等 / 刚放行过请求 → 立刻收手，把页面让给请求（请求优先，预热只是优化）。
+         * 剩下的平台由下一个请求按需导航，或 45 分钟后的保活补热。 */
+        if (this.pendingRequests > 0 || Date.now() < this.warmupYieldUntil) {
+          logger.info(`[warmup] 有请求正在使用页面 → 中止后续预热（${platform} 未预热）`);
+          return;
+        }
+
+        const acc = provider.getAccountId();
+        if (!isAccountAvailable(platform, acc) || isAccountBusy(platform, acc)) continue;
+
+        const started = Date.now();
+        let ok = false;
+        /* 声明「正在动页面」：等预热的请求会等这一步收尾再动手。 */
+        let finishStep!: () => void;
+        this.warmupStep = new Promise<void>((resolve) => {
+          finishStep = resolve;
+        });
+        try {
+          await provider.warmup();
+          /* 页面开起来 ≠ 登录态有效：再确认一次，启动日志里直接告诉你
+           * 「哪个账号需要重新登录」，而不是等第一个请求才发现。 */
+          ok = await provider.checkLoginStatus().catch(() => false);
+          const seconds = ((Date.now() - started) / 1000).toFixed(1);
+          if (ok) {
+            logger.info(`[warmup] ${platform}/${acc} 已就绪并保持打开（${seconds}s）`);
+          } else {
+            logger.warn(
+              `[warmup] ${platform}/${acc} 页面已打开，但**登录态无效**（${seconds}s）` +
+                ` → 需要重新登录：webaiapi login ${platform}`,
+            );
+          }
+        } catch (error) {
+          logger.warn(
+            `[warmup] ${platform}/${acc} 预热失败: ${String(error).slice(0, 140)}` +
+              ` → 可能需要重新登录：webaiapi login ${platform}`,
+          );
+        } finally {
+          finishStep();
+          this.warmupStep = null;
+        }
+
+        /* 主账号不可用 → 用同平台的**另一个账号**顶上来（普通实例，不建通道）。
+         * 这样「刚重登的那个号」能立刻接管，不用等重启或手动改配置。 */
+        if (!ok) {
+          const adopted = await this.adoptUsableAccount(platform, acc);
+          /* 该平台已换号 → 跳出本平台循环、继续下一个平台。
+           * ⚠️ 原来写的是 `return`（直接结束整个预热），后面平台就永远不会被预热。 */
+          if (adopted) break;
+        }
+      }
+
+      /* 本平台热好 → 立刻放行等这个平台的请求，不必陪后面最慢的平台一起等
+       * （实测 chatgpt 单独 212s，chatglm 只要 12s）。 */
+      this.settleStartupBarrier(platform);
+    }
+  }
+
+  /**
+   * 把同平台**另一个可用账号**换成主实例（普通 provider，不建通道页）。
+   *
+   * @returns 是否换成功
+   */
+  private async adoptUsableAccount(platform: string, exclude: string): Promise<boolean> {
+    const factory = PROVIDER_FACTORIES[platform];
+    if (!factory) return false;
+
+    for (const acc of ModelRouter.orderedAccounts(platform)) {
+      if (acc === exclude) continue;
+      if (!isAccountAvailable(platform, acc)) continue;
+
+      let candidate: BaseProvider | undefined;
+      try {
+        candidate = factory(acc);
+        await candidate.warmup();
+        if (!(await candidate.checkLoginStatus().catch(() => false))) continue;
+      } catch {
+        continue;
+      }
+
+      this.providers.set(platform, candidate);
+      this.pools.set(platform, [candidate]);
+      if (exclude) {
+        markAccountFailureHard(platform, exclude, {
+          seconds: ModelRouter.SESSION_DEAD_COOLDOWN_SECONDS,
+          reason: 'session_dead: 预热时登录态无效',
+        });
+      }
+      setAccountRole(platform, acc, 'main');
+      logger.warn(`[warmup] ${platform} 主账号 ${exclude} 不可用 → 已切换到 ${acc}`);
+      return true;
+    }
+    return false;
   }
 
   /** 注册 Provider，并把它声明的所有模型登记进 `modelToProvider`。 */
@@ -429,28 +682,13 @@ export class ModelRouter {
    * @returns 三元组列表；空列表表示没有独立通道可用，调用方应回落主候选。
    */
   getAuxCandidates(mainPlatform?: string): MixCandidate[] {
-    const preferred = mainPlatform ?? this.lastMainPlatform ?? undefined;
-    /* ⚠️ 2026-12-01 重构：辅助通道改为**从其它平台的账号池里挑**。
-     *
-     * 规则（用户要求）：
-     * - **绝不用与主通道相同的平台**：同一平台两个账号并行 = 同一人多会话同时在线，
-     *   是风控最容易判定为「自动化 / 共享账号」的形态（deepseek 封号即此类）；
-     * - 直接用账号池里已有的 provider 实例（各自的 `channelKey` 独立上下文），
-     *   **不再额外创建**「同平台第二账号」的通道 —— 那会变成同一账号两个浏览器会话。
-     *
-     * 没有候选时返回空列表，调用方自然回落到主通道（与主对话串行，功能不退化）。 */
-    const candidates: MixCandidate[] = [];
-    for (const platform of PLATFORM_MODEL_NAMES) {
-      if (platform === preferred) continue;
-      const pool = this.pools.get(platform) ?? [];
-      for (const provider of pool) {
-        const acc = provider.getAccountId();
-        if (!isAccountAvailable(platform, acc)) continue;
-        if (isAccountBusy(platform, acc)) continue;
-        candidates.push([platform, provider, pool.length]);
-      }
-    }
-    return candidates;
+    /* ⚠️ 2026-12-01：暂时**不提供**辅助通道。
+     * 现在每个平台只有一个主实例、且都使用**同一个共享页面**，
+     * 让另一个平台的实例去跑辅助任务会把主页面导航走（实测 chatglm 跑到 deepseek 页面上）。
+     * 等 provider 内部改成「按自己的 page 操作」、并恢复多实例后再打开。
+     * 调用方拿不到候选会自动回落到主通道（串行，功能不退化）。 */
+    void mainPlatform;
+    return [];
   }
 
   /**
@@ -564,8 +802,9 @@ export class ModelRouter {
       let candidate: BaseProvider | undefined = pool.find((p) => p.getAccountId() === acc);
       if (!candidate) {
         try {
-          // 池里没有（极少见）→ 现建一个，仍然走独立上下文
-          candidate = factory(acc, `${platform}:${acc}`);
+          /* ⚠️ 用**普通实例**（共享页），不要建 channelKey 通道 ——
+           * 通道页会被全局页面操作抢走（2026-12-01 实测）。 */
+          candidate = factory(acc);
         } catch {
           continue;
         }
@@ -610,6 +849,13 @@ export class ModelRouter {
     if (!this.isModelAvailable(model)) {
       throw new ModelNotFoundError(model);
     }
+
+    /* 首个请求先等**自己平台**的启动预热：预热与请求共用同一个页面，
+     * 并行会互相导航走 → 「网页结构异常 / 找不到输入框」（2026-12-01 实测）。
+     * 只等本平台（chatglm 12s 就不必陪 chatgpt 的 212s 一起等）；上限 30s 超时放行。 */
+    await this.waitForStartupWarmup(
+      PLATFORM_MODEL_NAMES.includes(model) ? model : undefined,
+    );
 
     if (model === 'mix') {
       return this.getBestProvider();

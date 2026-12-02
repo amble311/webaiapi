@@ -243,6 +243,11 @@ export class DeepSeekBrowserProvider extends BaseProvider {
    * ⚠️ 用**页面自己的 token**（`probeSession`），不用凭证里那份 —— deepseek 会轮换 token，
    * 凭证里的是旧的（实测：旧 token 打 API 仍 200，但网页会话已作废）。
    */
+  /** 预热：打开并导航页面、确认登录态（不发送消息），之后一直保持打开。 */
+  override async warmup(): Promise<void> {
+    await this.ensurePage();
+  }
+
   async checkLoginStatus(): Promise<boolean> {
     const now = Date.now();
     if (now - this.lastLoginCheck < DeepSeekBrowserProvider.LOGIN_CACHE_TTL * 1000) {
@@ -357,6 +362,7 @@ export class DeepSeekBrowserProvider extends BaseProvider {
     }
 
     const page = this.page;
+    if (!page) throw new Error('deepseek 页面不可用');
 
     /* ⚠️ 登录态的两半：Cookie（context 级）+ token（**启动前**注入的 localStorage）——
      * 缺任何一个页面都是访客。两件事都做完**只重载一次**（每次多花 2s）。 */
@@ -590,6 +596,29 @@ export class DeepSeekBrowserProvider extends BaseProvider {
     }
   }
 
+  /**
+   * 读页面上的「禁言 / 封禁」提示（没有则 null）。
+   *
+   * 2026-12-02 实测：账号被禁言时 deepseek **把整个输入框从 DOM 里移除**，
+   * 页面上只剩一句「由于违反用户使用规范，你的账号已被禁言至 …」。
+   * 只看「有没有输入框」会误判成「页面结构变了」，白跑两次重导航（20~30s）。
+   */
+  private async readRestriction(page: Page): Promise<string | null> {
+    return evaluateFn<string | null>(
+      page,
+      `() => {
+  try {
+    const text = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ');
+    if (!/禁言|封禁|违反用户使用规范|账号已被/.test(text)) return null;
+    const m = text.match(/由于[^。]{0,120}[。！!]?/);
+    return (m && m[0]) || text.slice(0, 120);
+  } catch (e) {
+    return null;
+  }
+}`,
+    ).catch(() => null);
+  }
+
   /** 把消息打进输入框并回车（页面自己解 PoW、带全套指纹）。 */
   private async sendMessage(page: Page, text: string): Promise<void> {
     const input = page.locator(INPUT_SELECTOR).first();
@@ -606,6 +635,16 @@ export class DeepSeekBrowserProvider extends BaseProvider {
        * 实测旧顺序白花 20~30s、日志看起来像「一直在重试」。
        * 只有**登录态正常**（ok / unknown）时，才把「没有输入框」当作页面没加载完，
        * 做**一次**自愈重导航。 */
+      /* 先看是不是被平台禁言：禁言时登录态（token）完全正常，重试再多次也没用。 */
+      const restriction = await this.readRestriction(page);
+      if (restriction) {
+        logger.warn(`[deepseek] 账号被平台限制发言：${restriction}`);
+        throw new Error(
+          `deepseek 账号被平台限制发言（禁言/封禁）：${restriction} ` +
+            '→ 这不是本项目的故障，禁言期内该账号无法发消息；换一个账号或等解禁。',
+        );
+      }
+
       const loginState = await this.probeSession(page);
       if (loginState === 'expired') {
         logger.warn('[deepseek] 页面没有输入框，且登录态已失效 → 立即停止重试');

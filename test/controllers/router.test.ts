@@ -117,3 +117,70 @@ describe('pickAvailableFromPool —— 多实例并行的核心语义', () => {
     ]);
   });
 });
+
+describe('启动预热与首个请求的顺序', () => {
+  it('⭐ 首个请求只等**自己平台**的预热，不等慢平台', async () => {
+    const router = new ModelRouter();
+    const anyRouter = router as unknown as {
+      warmUpAll: () => Promise<void>;
+      settleStartupBarrier: (p: string) => void;
+    };
+    let releaseChatgpt!: () => void;
+
+    // 用桩替换真实预热：chatglm 先热好，chatgpt 卡住不放
+    anyRouter.warmUpAll = async () => {
+      anyRouter.settleStartupBarrier('chatglm');
+      await new Promise<void>((resolve) => {
+        releaseChatgpt = resolve;
+      });
+      anyRouter.settleStartupBarrier('chatgpt');
+    };
+
+    router.beginStartupWarmup(0);
+    try {
+      await expect(router.waitForStartupWarmup('chatglm')).resolves.toBeUndefined();
+    } finally {
+      releaseChatgpt();
+    }
+  });
+
+  it('没有预热在跑时立即放行', async () => {
+    const router = new ModelRouter();
+    await expect(router.waitForStartupWarmup('chatglm')).resolves.toBeUndefined();
+  });
+
+  it('启动预热结束后，所有平台立即放行', async () => {
+    const router = new ModelRouter();
+    const anyRouter = router as unknown as { warmUpAll: () => Promise<void> };
+    anyRouter.warmUpAll = async () => undefined;
+    router.beginStartupWarmup(0);
+    await expect(router.waitForStartupWarmup('chatgpt')).resolves.toBeUndefined();
+  });
+});
+
+describe('预热给请求让路', () => {
+  it('⭐ 有请求在等预热时，预热不再开新的一步（页面让给请求）', async () => {
+    const router = new ModelRouter();
+    const anyRouter = router as unknown as {
+      pools: Map<string, unknown[]>;
+      pendingRequests: number;
+    };
+    const warmed: string[] = [];
+    const fake = (name: string) => ({
+      getAccountId: () => name,
+      warmup: async () => {
+        warmed.push(name);
+      },
+      checkLoginStatus: async () => true,
+    });
+
+    // 只留两个假平台，避免真的去开浏览器
+    anyRouter.pools.clear();
+    anyRouter.pools.set('p1', [fake('a')]);
+    anyRouter.pools.set('p2', [fake('b')]);
+
+    anyRouter.pendingRequests = 1; // 模拟「已有请求在等预热」
+    await router.warmUpAll();
+    expect(warmed).toEqual([]);
+  });
+});

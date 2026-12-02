@@ -22,10 +22,10 @@ import type { ElementHandle, Page } from 'playwright';
 
 import {
   accountCooldownInfo,
+  getBrowser,
   clearAccountRole,
   enterAccount,
   exitAccount,
-  getBrowser,
   getChannelPage,
   injectResponseJs,
   invalidateBrowser,
@@ -33,13 +33,13 @@ import {
   isAccountBreakerOpen,
   isAccountBusy,
   loadCookies,
+  peekPage,
   markAccountFailureHard,
   markAccountFailureSoft,
   markAccountSuccess,
   navigateTo,
   newWorkPage,
   noteAccountBreakerFailure,
-  peekPage,
   setAccountRole,
   transferAccountBusy,
 } from '../browser/manager.js';
@@ -398,7 +398,7 @@ export class ChatGLMBrowserProvider extends BaseProvider {
     if (!this.page) {
       logger.info('[chatglm] _ensure_initialized(): 初始化浏览器...');
 
-      // 导航到 ChatGLM 聊天页面（这会创建并更新全局 page）
+      // 回到共享页面（平台独立页面方案实测会让 chatglm 无法发送，已回退）
       await getBrowser();
       this.page = peekPage();
       if (!this.page) throw new Error('浏览器页面不可用');
@@ -507,17 +507,39 @@ export class ChatGLMBrowserProvider extends BaseProvider {
    * - 已登录且近期检查过 → 直接返回缓存（0 开销）
    * - 只有在尚未初始化页面时才真正导航一次，并复用该页面
    */
+  /**
+   * 预热：把这个账号的页面打开、导航到聊天页并保持（不发送任何消息）。
+   *
+   * 服务启动与周期保活都走它 —— 目的不是「重新登录」，而是让页面一直活着，
+   * 用户第一次发消息时不必再等导航/水合。
+   */
+  override async warmup(): Promise<void> {
+    await this.ensureInitialized();
+  }
+
   async checkLoginStatus(): Promise<boolean> {
+    /* 只缓存「已登录」：失败的账号要尽快能被重新探测到（用户刚重登的情况）。 */
+    if (
+      this.loggedIn &&
+      this.page &&
+      (Date.now() - this.lastLoginCheck) / 1000 < this.LOGIN_CACHE_TTL
+    ) {
+      return true;
+    }
+
     if (this.channelKey) {
-      // 辅助通道**不做整页导航探测** —— 探测走的是全局页面 + `navigateTo()`，
-      // 那会把**主页面**劫持到自己这个账号上，主会话的复用链当场断掉。
-      // 这里只看凭证文件里有没有 cookie：真有登录问题，后续发送会失败并回落到主通道。
+      this.lastLoginCheck = Date.now();
+      /* ⚠️ 2026-12-01：通道实例现在有**自己独立的 page / context**，
+       * 探测不会再劫持主页面 —— 所以可以（也必须）做真实的页面探测。
+       * 旧实现只看「凭证里有没有 cookie」，于是失效账号也被判成可用，
+       * 请求进去后才发现页面停在首页/输入框为空（用户看到 16s 后失败）。 */
       try {
-        const auth = loadAuth(PLATFORM, { accountId: this.accountId });
-        const ok = Boolean(auth?.cookies?.length);
+        await this.ensureChannelPage();
+        if (!this.page) return false;
+        const ok = await this.probeLoggedIn(this.page);
         if (!ok) {
           logger.warn(
-            `[chatglm] 辅助通道 ${this.channelKey} 账号 ${this.accountId} 凭证缺少 Cookie`,
+            `[chatglm] 通道 ${this.channelKey} 账号 ${this.accountId} 未登录（页面 ${this.page.url()}）`,
           );
         }
         return ok;
@@ -542,8 +564,7 @@ export class ChatGLMBrowserProvider extends BaseProvider {
     try {
       const { page } = await getBrowser();
 
-      // 2) 与全局页面保持同步。浏览器可能被重建，此时 this.page 是失效句柄，
-      //    而 getBrowser() 返回的是新的空白页。
+      // 2) 与全局页面保持同步。浏览器可能被重建，此时 this.page 是失效句柄。
       if (this.page !== page) {
         if (this.page !== null) {
           logger.warn('[chatglm] 页面句柄已变化（浏览器被重建），同步为新页面并重置状态');
@@ -645,6 +666,10 @@ export class ChatGLMBrowserProvider extends BaseProvider {
    * 因此这里必须显式识别访客身份（看用户名标识，而不是"有没有用户元素"）。
    */
   private async probeLoggedIn(page: Page): Promise<boolean> {
+    /* ⚠️ 2026-12-01 反例：**不能**用「URL 是不是 `/`」判断未登录。
+     * 新版 GLM 的聊天首页就是 `https://chatglm.cn/?lang=zh`（页面上有输入框、
+     * 侧边栏显示真实用户名），按路径判断会把正常账号误判成失效。
+     * 登录与否只看页面上的身份标识（见下方 NOT_LOGGED_MARKERS）。 */
     let info: { name?: string; raw?: string; has_user_el?: boolean };
     try {
       info = (await page.evaluate(iife(PROBE_LOGGED_IN_JS))) as typeof info;
@@ -774,6 +799,10 @@ export class ChatGLMBrowserProvider extends BaseProvider {
     // 下一次同会话的请求同样可以只发增量。
     await this.sendMessage(messageContent, sessionKey, Boolean(deltaMsg && canReuse));
     logger.info('[chatglm] 消息已发送，等待 AI 回复...');
+
+    /* ⚠️ 2026-12-01 反例：这里原来加过「发送后 URL 是 `/` 就判定会话失效」，
+     * 但新版 GLM 的聊天页**本来就是** `https://chatglm.cn/?lang=zh` ——
+     * 等于每次发送都自损。已移除；失效判定交给 SSE / DOM 产出与 `probeLoggedIn`。 */
 
     /* 侦察：把「平台自己的请求体」导出来（判断能否用平台原生函数调用通道承载客户端工具）。
      * 只读、只落盘 + 打日志，失败一律不影响主流程。 */
@@ -1598,10 +1627,19 @@ export class ChatGLMBrowserProvider extends BaseProvider {
 
         // 等待输入框就绪（最多 10s）
         let textarea: ElementHandle<SVGElement | HTMLElement> | null = null;
+        /* ⚠️ 2026-12-01：新版首页会同时存在**隐藏的** textarea（占位）和真实输入框，
+         * `page.$(sel)` 拿第一个 → 拿到隐藏元素 → `fill()` 不报错但内容为空
+         * （日志「输入框内容为空，fill() 未生效」）。这里必须挑**可见且有尺寸**的那个。 */
         for (const sel of INPUT_SELECTORS) {
           for (let i = 0; i < 5 && !textarea; i += 1) {
             try {
-              textarea = (await this.page.$(sel)) ?? null;
+              const handles = await this.page.$$(sel);
+              for (const handle of handles) {
+                const box = await handle.boundingBox().catch(() => null);
+                if (!box || box.width < 20 || box.height < 10) continue;
+                textarea = handle;
+                break;
+              }
             } catch {
               textarea = null;
             }

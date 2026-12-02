@@ -433,3 +433,39 @@ describe('parseToolCallsFromText — `<call>` 别名与空调用', () => {
     expect(r.text).not.toContain('tool_call');
   });
 });
+
+describe('Pattern 8：裸 JSON（没有 <tool_call> 包装）', () => {
+  const maps = createToolMaps([
+    {
+      type: 'function',
+      function: {
+        name: 'btc_brief',
+        parameters: { properties: {} },
+      },
+    },
+  ] as ToolDefinition[]);
+
+  it('⭐ 整条回复就是一个裸 JSON → 识别为工具调用，正文为空', () => {
+    const r = parseToolCallsFromText('{"name":"btc_brief","arguments":{}}', maps);
+    expect(r.toolCalls).toHaveLength(1);
+    expect(r.toolCalls[0]?.function.name).toBe('btc_brief');
+    expect(r.text.trim()).toBe('');
+  });
+
+  it('代码围栏里只有一个裸 JSON 也算（残留的 ``` 会被忽略）', () => {
+    const r = parseToolCallsFromText('```json\n{"name":"btc_brief","arguments":{}}\n```', maps);
+    expect(r.toolCalls).toHaveLength(1);
+  });
+
+  it('⭐ 裸 JSON 只是正文的一部分 → 保持为正文（不能把解释文字吃掉）', () => {
+    const text = '示例格式如下：\n{"name":"btc_brief","arguments":{}}\n调用它会返回行情。';
+    const r = parseToolCallsFromText(text, maps);
+    expect(r.toolCalls).toHaveLength(0);
+    expect(r.text).toContain('返回行情');
+  });
+
+  it('未知工具名 → 不当成工具调用', () => {
+    const r = parseToolCallsFromText('{"name":"not_a_tool","arguments":{}}', maps);
+    expect(r.toolCalls).toHaveLength(0);
+  });
+});

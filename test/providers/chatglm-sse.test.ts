@@ -443,3 +443,39 @@ describe('countPlatformToolCalls', () => {
     ).toBe(2);
   });
 });
+
+describe('extractSseAll — 重复下发的同一段（2026-12-01 用户截图）', () => {
+  const evt = (text: string): string =>
+    `data: {"id":"x","parts":[{"logic_id":"a","content":[{"type":"text","text":${JSON.stringify(text)}}]}]}\n`;
+
+  it('⭐ 同一段长文本被重推 3 次 → 只保留一份（不会显示三遍）', () => {
+    const piece = '结论：三周期冲突，保持观望不做，安排下一跳巡检。';
+    const raw = evt(piece) + evt(piece) + evt(piece);
+    expect(extractSseAll(raw).answer).toBe(piece);
+  });
+
+  it('正常的增量片段仍然会拼接（短片段不受影响）', () => {
+    const raw = evt('结论：') + evt('保持') + evt('观望');
+    expect(extractSseAll(raw).answer).toBe('结论：保持观望');
+  });
+});
+
+describe('extractSseAll — 近似快照（差几个字符的整段补发）', () => {
+  const evt = (text: string): string =>
+    `data: {"id":"x","parts":[{"logic_id":"a","content":[{"type":"text","text":${JSON.stringify(text)}}]}]}\n`;
+
+  it('⭐ 第二次是整段（末尾微调）→ 替换而不是拼接（不会显示两遍）', () => {
+    const first =
+      '结论：三周期冲突（周 0 / 日 -1 / 4h 0，side_filter=none），1h 择时 skipped → 观望不做，安排下一跳巡检。';
+    const second =
+      '结论：三周期冲突（周 0 / 日 -1 / 4h 0，side_filter=none），1h 择时 skipped → 观望不做，安排下一跳巡检，日志已记录完成。';
+    const r = extractSseAll(evt(first) + evt(second)).answer;
+    expect(r).toBe(second);
+    expect(r.split('结论：').length - 1).toBe(1);
+  });
+
+  it('新片段包含已累积内容 → 视为快照（替换，不追加）', () => {
+    const r = extractSseAll(evt('结论：观望') + evt('结论：观望不做')).answer;
+    expect(r).toBe('结论：观望不做');
+  });
+});

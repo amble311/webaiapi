@@ -452,6 +452,42 @@ export function parseToolCallsFromText(
     }
   }
 
+  /* --- Pattern 8：**裸 JSON**（2026-12-01 用户实测）---
+   * 模型有时不写 `<tool_call>` 包装，直接吐 `{"name":"btc_brief","arguments":{}}`，
+   * 于是被当成正文发给客户端（界面上就是一行 JSON 文本，任务没执行）。
+   * 判定必须**很严**，否则会把「解释这段 JSON」的正常回答也吃掉：
+   *   ① `name` 必须是客户端真实存在的工具（`buildToolCall` 解析失败就丢弃）；
+   *   ② 整条回复去掉该 JSON 后必须没有实质文字（只剩空白/标点/代码围栏）。 */
+  if (toolCalls.length === 0) {
+    const before = toolCalls.length;
+    /* ① 必须是**客户端真实存在的工具**（`maps` 里没有就是普通 JSON，不能吞）。
+     * 注意 `buildToolCall` 会保留未知名字（那是另一条「绝不丢弃」的规则），
+     * 所以这里要单独校验。 */
+    const known = new Set([
+      ...Object.keys(maps.param ?? {}),
+      ...Object.keys(maps.props ?? {}),
+    ]);
+    scanStandaloneJson(normalized, toolCalls, removalSpans, maps, (name) => known.has(name));
+    if (toolCalls.length > before) {
+      let rest = normalized;
+      for (const [start, end] of [...removalSpans].sort((a, b) => b[0] - a[0])) {
+        rest = rest.slice(0, start) + rest.slice(end);
+      }
+      // 代码围栏 ```json 也算「没有实质内容」
+      const leftover = rest
+        .replace(/```[\w-]*/gu, '')
+        .replace(/[`\s、，。:：;；]+/gu, '');
+      if (leftover.length > 0) {
+        // 还有别的内容 → 这是正文里引用的 JSON，不是工具调用
+        logger.info('[tool_calls] 裸 JSON 藏在正文里（去掉后仍有文字），按正文处理');
+        toolCalls.length = before;
+        removalSpans.length = 0;
+      } else {
+        logger.info('[tool_calls] 裸 JSON（无 <tool_call> 包装）→ 识别为工具调用');
+      }
+    }
+  }
+
   // --- Pattern 6：标签全碎时从正文里扫 JSON ---
   if (toolCalls.length === 0 && BROKEN_TAG_INDICATOR.test(normalized)) {
     logger.info('[tool_calls] 标签破碎但未提取到工具调用，启用 Pattern 6 兜底扫描');
@@ -523,6 +559,8 @@ function scanStandaloneJson(
   toolCalls: ToolCallPayload[],
   removalSpans: Span[],
   maps: ToolMaps,
+  /** 额外的名字校验（Pattern 8 用来确保「只有真实存在的工具才被识别」）。 */
+  acceptName?: (name: string) => boolean,
 ): void {
   for (const match of source.matchAll(new RegExp(JSON_NAME_START.source, 'gu'))) {
     const jsonStart = match.index ?? 0;
@@ -534,6 +572,7 @@ function scanStandaloneJson(
     const data = decoded.value as Record<string, unknown>;
     if (!data || typeof data !== 'object') continue;
     if (!('name' in data) || !('arguments' in data)) continue;
+    if (acceptName && !acceptName(String(data['name']))) continue;
 
     const tc = buildToolCall(data['name'] as string | undefined, data['arguments'], maps);
     if (tc) {

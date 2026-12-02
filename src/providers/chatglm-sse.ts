@@ -292,10 +292,31 @@ export function extractSseAll(raw: string): SseExtractResult {
           } else {
             g.count += 1;
             if (s.length > g.longest.length) g.longest = s;
+            /* ⚠️ **重复下发**（2026-12-01 用户截图：最后一段结论重复 3 次）：
+             * 平台偶尔把**整段已发内容再推一遍**（重连/快照补发），
+             * 无脑追加会得到 A+A+A → 客户端显示三遍。
+             * 判定：新片段是当前累积内容的**后缀**且长度可观 → 视为重放，跳过。 */
+            if (s.length >= 8 && g.joined.endsWith(s)) continue;
             /* 快照信号：新片段**包含**当时已累积的内容（整段改写/扩展/重复下发）。
              * ⚠️ 只能查这个方向：反向（累积包含新片段）在增量流里天天发生
-             *    （例如累积 `…127.0.0.1` 之后来一个增量片段 `0.`）。 */
-            if (g.joined && s.includes(g.joined)) g.sawSnapshot = true;
+             *    （例如累积 `…127.0.0.1` 之后来一个增量片段 `0.`）。
+             * 命中时**替换**而不是追加（追加会得到 A+全文，客户端显示两遍）。 */
+            if (g.joined && s.includes(g.joined)) {
+              g.sawSnapshot = true;
+              g.joined = s;
+              continue;
+            }
+            /* **近似快照**（2026-12-01 实测：整段结论重复 2~3 次）：
+             * 平台补发的"整段"与已累积内容差几个字符（标点/末尾微调），
+             * 既不等于后缀、也不严格包含 → 旧逻辑会拼成 A + A'，看起来就是重复。
+             * 判据：公共前缀 ≥ 两者较短者的 70%，且新片段足够长。 */
+            const common = commonPrefixLength(g.joined, s);
+            const shorter = Math.min(g.joined.length, s.length);
+            if (shorter >= 40 && common >= shorter * 0.7) {
+              g.sawSnapshot = true;
+              g.joined = s;
+              continue;
+            }
             g.joined += s;
           }
           continue;
@@ -345,6 +366,14 @@ export function extractSseAll(raw: string): SseExtractResult {
   }
 
   return { answer, think, finished, platformTools };
+}
+
+/** 两个字符串的公共前缀长度（用于识别"近似快照"）。 */
+function commonPrefixLength(a: string, b: string): number {
+  const n = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < n && a.charCodeAt(i) === b.charCodeAt(i)) i += 1;
+  return i;
 }
 
 /** `extractSseAll` 的兼容封装：只要正文与思考。 */
@@ -410,6 +439,13 @@ export function safeIncremental(
   if (!lastText) return currentText;
   if (currentText.startsWith(lastText)) return currentText.slice(lastText.length) || undefined;
   if (lastText.startsWith(currentText)) return undefined;
+  /* 近似改写（只差几个字）：按公共前缀切尾巴，避免把整段又发一遍
+   * （2026-12-01 用户截图：整段结论重复 3 次，就是这个分支整段重发导致的）。 */
+  const common = commonPrefixLength(lastText, currentText);
+  const shorter = Math.min(lastText.length, currentText.length);
+  if (shorter >= 40 && common >= shorter * 0.7) {
+    return currentText.slice(common) || undefined;
+  }
   return currentText;
 }
 
