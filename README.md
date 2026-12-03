@@ -2,7 +2,7 @@
 
 **中文** | [English](https://github.com/amble311/webaiapi/blob/main/README.en.md)
 
-把 AI 聊天网页（**ChatGLM / 智谱清言**、**DeepSeek**、**ChatGPT**）包装成 **OpenAI 兼容 API**。
+把 AI 聊天网页（**ChatGLM / 智谱清言**、**DeepSeek**、**ChatGPT**、**通义千问**）包装成 **OpenAI 兼容 API**。
 纯浏览器自动化（Playwright Firefox），**不需要 API Key、不需要逆向签名**——你只要在浏览器里登录一次。
 
 用它可以在任何支持 OpenAI 协议的客户端（CodeBuddy、Trae、Cursor、各类 SDK）里，
@@ -120,10 +120,11 @@ webaiapi logout chatglm --account acc2 --yes
 
 | 模型名 | 说明 |
 |---|---|
-| `mix` | 自动按平台顺序故障转移（chatglm → deepseek → chatgpt） |
+| `mix` | 自动按平台顺序故障转移（chatglm → deepseek → chatgpt → qianwen） |
 | `chatglm` | 平台名模型，只跨账号、不跨平台 |
 | `deepseek` | 同上（DeepSeek 网页版） |
 | `chatgpt` | 同上（ChatGPT 网页版）⚠️ 见下方网络要求 |
+| `qianwen` | 同上（通义千问网页版）⚠️ 见下方风控提示 |
 | `glm-4` / `glm-3` | ChatGLM 的具体模型别名 |
 
 > ⚠️ **`chatgpt` 需要能正常访问 `chatgpt.com` 的网络环境**（一般要代理/VPN）：
@@ -134,6 +135,17 @@ webaiapi logout chatglm --account acc2 --yes
 > - 登录用 **Firefox**（`LOGIN_BROWSER=firefox`，默认）—— 实测 Chromium/Playwright 过不了 Cloudflare 真人验证 ✗；
 > - **首次请求要等页面水合**（约 30~90s，算在 `REQUEST_TIMEOUT` 里），之后同一进程内会快；
 > - 目前是**整段返回**（不逐字流式），先保证内容完整。
+
+> ⚠️ **`qianwen`（通义千问）有阿里风控**：连续发若干次后会返回
+> `FAIL_SYS_USER_VALIDATE`（x5sec 滑块）。这时需要**人工过一次**：
+> ```bash
+> webaiapi stop
+> BROWSER_HIDDEN_WINDOW=false webaiapi start   # 窗口会出现在桌面
+> # 再发一次请求 → 弹出滑块 → 拖到最右
+> webaiapi stop && webaiapi start              # 回到隐藏模式
+> ```
+> 通过后 cookie 存在共享档案里，一段时间内不再触发。高频自动化必然周期性遇到它，
+> 这一点和 deepseek/chatglm 不同 —— 不适合无人值守的高并发场景。
 
 ## 多账号（可选，但推荐）
 

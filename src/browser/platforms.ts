@@ -448,11 +448,13 @@ export const PLATFORM_LIST: readonly PlatformSpec[] = [
     displayName: '通义千问',
     loginUrl: 'https://www.qianwen.com/',
     apiPattern: {
-      urlPattern: 'chat2-api.qianwen.com/api/v2/chat',
+      /* 实测（2026-12-03）：对话流是 `chat2`（不是 `chat2-api`）+ `/api/v2/chat`；
+       * 认证同时依赖 `x-xsrf-token` / `x-deviceid` / `x-platform` 与 SSO cookie。 */
+      urlPattern: 'chat2.qianwen.com/api/v2/chat',
       authHeader: 'x-xsrf-token',
       authPrefix: '',
     },
-    providerImplemented: false,
+    providerImplemented: true,
     extractIdentity: (auth) => extractCookieScan(auth, 'qianwen'),
   },
   {
