@@ -34,8 +34,10 @@ import { loadAccountState, startAccountStateFlush } from '../browser/account-sta
 import { listAccounts } from '../browser/credentials.js';
 import { PLATFORM_IDS } from '../browser/platforms.js';
 import {
+  disposeAllAccountBrowsers,
   disposeAllChannels,
   disposeSharedBrowser,
+  reapIdleAccountBrowsers,
   flushChannelStates,
   isAccountAvailable,
 } from '../browser/manager.js';
@@ -58,6 +60,9 @@ let archiveCleanupTimer: NodeJS.Timeout | null = null;
 
 /** 槽位状态（cookie + localStorage）周期落盘的定时器。 */
 let slotStateFlushTimer: NodeJS.Timeout | null = null;
+
+/** 账号浏览器（每账号一个 Firefox 进程）的空闲回收定时器。 */
+let accountBrowserReaper: NodeJS.Timeout | null = null;
 
 /** 「保活」定时器：周期性把各账号页面碰一次，避免闲置过期。 */
 let keepWarmTimer: NodeJS.Timeout | null = null;
@@ -421,6 +426,18 @@ export async function startServer(): Promise<number> {
     logger.info(`[warmup] 保活已启用：每 ${settings.keepWarmMinutes} 分钟确认一次页面仍可用`);
   }
 
+  /* 账号浏览器回收：每个账号一个**独立 Firefox 进程**，闲置太久必须收掉，
+   * 否则 6 个账号 = 2GB+ 常驻。档案保留，下次冷启动 3~6s（登录态不丢）。 */
+  accountBrowserReaper = setInterval(
+    () => {
+      void reapIdleAccountBrowsers().catch((error) =>
+        logger.debug(`[account-browser] 回收失败: ${errorMessage(error)}`),
+      );
+    },
+    5 * 60_000,
+  );
+  accountBrowserReaper.unref?.();
+
   // ===== 优雅关闭 =====
   const shutdown = async (signal: string): Promise<void> => {
     logger.info(`收到 ${signal}，正在关闭...`);
@@ -445,12 +462,17 @@ export async function startServer(): Promise<number> {
       clearInterval(keepWarmTimer);
       keepWarmTimer = null;
     }
+    if (accountBrowserReaper) {
+      clearInterval(accountBrowserReaper);
+      accountBrowserReaper = null;
+    }
     stopSessionRefreshLoop();
     await waitForBackgroundTasks();
     try {
       /* 先落盘槽位状态（cookie + localStorage），再关 context ——
        * 顺序反了就什么都存不下来了（2026-12-01） */
       await flushChannelStates();
+      await disposeAllAccountBrowsers();
       await disposeAllChannels();
       await disposeSharedBrowser();
       logger.info('浏览器资源已清理');

@@ -29,7 +29,7 @@ import {
   type Request,
 } from 'playwright';
 
-import { resolveBrowserProxy } from './manager.js';
+import { accountProfileDir, resolveBrowserProxy } from './manager.js';
 import { clearStaleProfileLock } from './profile-lock.js';
 import { expandHome, settings } from '../config.js';
 import { logger } from '../log/logger.js';
@@ -452,7 +452,13 @@ export class AuthCapture {
        *   ② `BROWSER_PROFILE_DIR`（默认开）：**持久化档案** → 登录态跨启动保留；
        *   ③ 空字符串：每次开空白档案（旧行为）。 */
       const cdpEndpoint = String(settings.browserCdpEndpoint ?? '').trim();
-      const profileDirRaw = String(settings.browserProfileDir ?? '').trim();
+      /* ⚠️ 2026-12-04 每账号独立浏览器：`--account` 指定了账号时，登录必须写进
+       * **该账号自己的档案**，否则服务端那个账号的浏览器看不到新会话。
+       * 没指定账号（自动派生）时仍用旧共享档案，服务端首次启动会从它复制一份。 */
+      const profileDirRaw =
+        this._accountId && this._accountId !== '__pending__' && this._accountId !== 'default'
+          ? accountProfileDir(this.platform, this._accountId)
+          : String(settings.browserProfileDir ?? '').trim();
       /* ⚠️ 默认 **Firefox**（2026-10-19 实测）：Cloudflare Turnstile 只放行 Firefox 路径；
        * Chromium（Playwright 驱动）即使去掉自动化标记也会被判定，ChatGPT 登录过不了验证 ✗。 */
       const useFirefox = String(settings.loginBrowser ?? 'firefox').trim().toLowerCase() !== 'chrome';

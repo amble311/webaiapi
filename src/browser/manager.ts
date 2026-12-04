@@ -24,10 +24,10 @@
  *   但「挑哪个账号」的业务决策留在 provider 与 router 里。
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, writeFileSync, mkdirSync } from 'node:fs';
+import { cpSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import type { Browser, BrowserContext, Page } from 'playwright';
+import { firefox, type Browser, type BrowserContext, type Page } from 'playwright';
 
 import { expandHome, settings } from '../config.js';
 import { logger } from '../log/logger.js';
@@ -922,6 +922,296 @@ export async function resolveHeadlessMode(): Promise<{
  *
  * 健康检查**只读本地状态**（不发 RPC），见文件头「三条铁律」。
  */
+/* ------------------------------------------------------------------ */
+/* 每账号独立浏览器（独立进程 + 独立档案）                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 账号级与平台级隔离的浏览器。
+ *
+ * ## 为什么不再共用一个 page（2026-12-04 事故后的架构调整）
+ * 旧架构：**1 个 Firefox 进程 / 1 个档案 / 1 个 page**，四个平台轮流在同一个 tab 上
+ * 导航。代价是：
+ * 1. **互相踩踏**：deepseek 掉登录停在 `/sign_in` 并自己不停跳转，chatglm 切回时
+ *    `page.goto` 抛 `NS_BINDING_ABORTED` → 页面还在 deepseek 上 → chatglm 一整天全挂；
+ * 2. **反复整页 reload**：每次切平台都是重新加载 SPA（通义的风控脚本也重新初始化），
+ *    这是通义 x5sec 被频繁触发的原因之一；
+ * 3. **cookie / 会话串味**：同一档案里多个账号互相覆盖 token（deepseek 的 40003 就踩过）；
+ * 4. **无法并行**：同一时刻只能有一个平台在跑。
+ *
+ * ## 现在的做法
+ * `platform:accountId` → **独立 Firefox 进程 + 独立持久化档案**
+ * （`~/.ai-api/browser/accounts/<platform>__<account>/`），各自一个 page：
+ * - 设备指纹、cookie、localStorage 全部按账号稳定；
+ * - 一个账号出事（被风控 / 掉登录 / 浏览器崩）不影响别人；
+ * - 不同账号可以真正并行。
+ *
+ * ⚠️ 进程是**惰性启动**的（第一次要用才开），并且超过
+ * {@link ACCOUNT_BROWSER_IDLE_MS} 没被用过会被回收（档案保留，登录态不丢）。
+ */
+interface AccountBrowserEntry {
+  browser: Browser;
+  context: BrowserContext;
+  page: Page;
+  lastUsed: number;
+  /** 启动时刻（用于判断凭证文件是否比浏览器新）。 */
+  startedAt: number;
+  /** 上次从凭证注入 cookie 的时间。 */
+  cookiesSyncedAt: number;
+}
+
+/** 账号浏览器空闲多久回收（毫秒）。档案保留，下次冷启动约 3-6s。 */
+export const ACCOUNT_BROWSER_IDLE_MS = 20 * 60_000;
+
+const accountBrowsers = new Map<string, AccountBrowserEntry>();
+const accountLaunching = new Map<string, Promise<AccountBrowserEntry>>();
+
+/** 账号浏览器 key（`platform:accountId`）。 */
+export function accountBrowserKey(platform: string, accountId: string): string {
+  return `${platform}:${accountId}`;
+}
+
+/** 账号专属档案目录。 */
+export function accountProfileDir(platform: string, accountId: string): string {
+  const base = expandHome(
+    settings.browserRuntimeProfileDir ||
+      settings.browserProfileDir ||
+      '~/.ai-api/browser/profile',
+  );
+  const root = join(dirname(base), 'accounts');
+  return join(root, sanitizeSegment(`${platform}__${accountId}`));
+}
+
+/**
+ * 首次为该账号建档案时，从**旧的共享档案**复制最小登录状态（一次性迁移）。
+ *
+ * 为什么需要：0.8.0 之前所有平台共用一个档案，登录态（cookie + localStorage）都在那里；
+ * 直接开新目录会是空档案 → 页面变游客。这里只复制必要的几样（13MB 左右），
+ * 不复制 1GB 的缓存。
+ *
+ * ⚠️ 多账号平台：第二个账号不要靠复制（会继承第一个账号的会话），
+ * 用 `webaiapi login <platform> --account <id>` 登录到它自己的档案。
+ */
+function seedAccountProfile(dir: string): void {
+  try {
+    if (existsSync(join(dir, 'cookies.sqlite'))) return;
+
+    const legacy = expandHome(settings.browserProfileDir || '');
+    if (!legacy || !existsSync(join(legacy, 'cookies.sqlite'))) return;
+    if (legacy === dir) return;
+
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const files = [
+      'cookies.sqlite',
+      'cookies.sqlite-wal',
+      'cookies.sqlite-shm',
+      'prefs.js',
+      'permissions.sqlite',
+      'cert9.db',
+      'key4.db',
+      'pkcs11.txt',
+      'times.json',
+    ];
+    for (const file of files) {
+      const from = join(legacy, file);
+      if (existsSync(from)) cpSync(from, join(dir, file), { recursive: false, force: true });
+    }
+    const storage = join(legacy, 'storage', 'default');
+    if (existsSync(storage)) {
+      cpSync(storage, join(dir, 'storage', 'default'), { recursive: true, force: true });
+    }
+    logger.info(`[account-browser] 已从旧共享档案迁移登录状态到 ${dir}`);
+  } catch (error) {
+    logger.warn(`[account-browser] 迁移旧档案失败: ${String(error)}`);
+  }
+}
+
+/** 档案目录名只保留安全字符（accountId 里可能有 `/`、空格等）。 */
+function sanitizeSegment(value: string): string {
+  const cleaned = value.replace(/[^A-Za-z0-9._-]/g, '-').replace(/-+/g, '-');
+  return cleaned.slice(0, 120) || 'account';
+}
+
+/**
+ * 取某个账号**自己的**页面（没有就启动一个独立浏览器）。
+ *
+ * 并发安全：同一个账号同时只启动一次（共用 in-flight promise）。
+ */
+export async function getAccountPage(
+  platform: string,
+  accountId: string,
+  /** 辅助通道 key（历史参数，保留以兼容调用方；账号隔离已由 key 本身保证）。 */
+  _channelKey?: string,
+): Promise<Page> {
+  const key = accountBrowserKey(platform, accountId);
+
+  const existing = accountBrowsers.get(key);
+  if (existing && !existing.page.isClosed()) {
+    existing.lastUsed = Date.now();
+    await refreshAccountCookies(existing, platform, accountId);
+    return existing.page;
+  }
+  if (existing) accountBrowsers.delete(key);
+
+  const pending = accountLaunching.get(key);
+  if (pending) {
+    const entry = await pending;
+    entry.lastUsed = Date.now();
+    return entry.page;
+  }
+
+  const promise = launchAccountBrowser(key, platform, accountId);
+  accountLaunching.set(key, promise);
+  try {
+    const entry = await promise;
+    accountBrowsers.set(key, entry);
+    return entry.page;
+  } finally {
+    accountLaunching.delete(key);
+  }
+}
+
+/** 真正启动一个账号浏览器。 */
+async function launchAccountBrowser(
+  key: string,
+  platform: string,
+  accountId: string,
+): Promise<AccountBrowserEntry> {
+  const dir = accountProfileDir(platform, accountId);
+  seedAccountProfile(dir);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (clearStaleProfileLock(dir)) {
+    logger.warn(`[account-browser] 清理了陈旧档案锁: ${dir}`);
+  }
+
+  const { headless, display } = await resolveHeadlessMode();
+  const proxy = resolveBrowserProxy();
+
+  logger.info(
+    `[account-browser] 启动 ${key} 的独立浏览器（${headless ? '无头' : `有头 DISPLAY=${display ?? '?'}`}）`,
+  );
+
+  const context = await firefox.launchPersistentContext(dir, {
+    headless,
+    viewport: { width: 1920, height: 1080 },
+    locale: 'zh-CN',
+    ...(proxy ? { proxy: { server: proxy } } : {}),
+  });
+
+  try {
+    await context.addInitScript({ content: STEALTH_JS });
+    await context.addInitScript({ content: SSE_CAPTURE_JS });
+  } catch (error) {
+    logger.warn(`[account-browser] ${key} 注入脚本失败: ${String(error)}`);
+  }
+
+  /* 新档案是空的 → 用凭证里的 cookie 恢复登录态（老档案已经有会话就不用管）。 */
+  try {
+    const auth = loadAuth(platform, { accountId });
+    const cookies = auth?.cookies ?? [];
+    if (cookies.length > 0) {
+      await context.addCookies(normalizeCookies(cookies) as Parameters<BrowserContext['addCookies']>[0]);
+      logger.info(`[account-browser] ${key} 注入 ${cookies.length} 个 cookie`);
+    }
+  } catch (error) {
+    logger.warn(`[account-browser] ${key} 注入 cookie 失败: ${String(error)}`);
+  }
+
+  const page = context.pages()[0] ?? (await context.newPage());
+  const browser = context.browser();
+  if (!browser) throw new Error('账号浏览器没有返回 browser 实例');
+
+  return {
+    browser,
+    context,
+    page,
+    lastUsed: Date.now(),
+    startedAt: Date.now(),
+    cookiesSyncedAt: Date.now(),
+  };
+}
+
+/**
+ * 凭证文件比浏览器新 → 重新注入 cookie。
+ *
+ * 场景：服务在跑（账号浏览器是热的），用户跑了 `webaiapi login deepseek` 重登。
+ * 不重注入的话，进程里还是旧的失效 cookie，请求一直失败到下次回收（最长 20 分钟）。
+ */
+async function refreshAccountCookies(
+  entry: AccountBrowserEntry,
+  platform: string,
+  accountId: string,
+): Promise<void> {
+  try {
+    const auth = loadAuth(platform, { accountId });
+    const capturedAt = Number(auth?.captured_at ?? 0) * (String(auth?.captured_at ?? '').length <= 10 ? 1000 : 1);
+    if (!Number.isFinite(capturedAt) || capturedAt <= entry.cookiesSyncedAt) return;
+    const cookies = auth?.cookies ?? [];
+    if (cookies.length === 0) return;
+    await entry.context.addCookies(
+      normalizeCookies(cookies) as Parameters<BrowserContext['addCookies']>[0],
+    );
+    entry.cookiesSyncedAt = Date.now();
+    logger.info(
+      `[account-browser] ${platform}:${accountId} 凭证已更新 → 重新注入 ${cookies.length} 个 cookie`,
+    );
+  } catch (error) {
+    logger.debug(`[account-browser] 刷新 cookie 失败: ${String(error)}`);
+  }
+}
+
+/** 关掉某个账号的浏览器（档案保留）。 */
+export async function disposeAccountBrowser(
+  platform: string,
+  accountId: string,
+): Promise<void> {
+  const key = accountBrowserKey(platform, accountId);
+  const entry = accountBrowsers.get(key);
+  accountBrowsers.delete(key);
+  if (!entry) return;
+  try {
+    await entry.context.close();
+    logger.info(`[account-browser] 已关闭 ${key}`);
+  } catch (error) {
+    logger.debug(`[account-browser] 关闭 ${key} 失败: ${String(error)}`);
+  }
+}
+
+/** 当前开着的账号浏览器（`/v1/status` 与诊断用）。 */
+export function listAccountBrowsers(): Array<{ key: string; idleMs: number }> {
+  const now = Date.now();
+  return [...accountBrowsers.entries()].map(([key, entry]) => ({
+    key,
+    idleMs: now - entry.lastUsed,
+  }));
+}
+
+/** 回收空闲太久的账号浏览器；返回被回收的 key。 */
+export async function reapIdleAccountBrowsers(
+  idleMs = ACCOUNT_BROWSER_IDLE_MS,
+): Promise<string[]> {
+  const now = Date.now();
+  const idle = [...accountBrowsers.entries()]
+    .filter(([, entry]) => now - entry.lastUsed > idleMs)
+    .map(([key]) => key);
+
+  for (const key of idle) {
+    const [platform, ...rest] = key.split(':');
+    await disposeAccountBrowser(platform ?? '', rest.join(':'));
+  }
+  if (idle.length > 0) logger.info(`[account-browser] 回收空闲浏览器: ${idle.join(', ')}`);
+  return idle;
+}
+
+/** 关掉所有账号浏览器（服务退出时调用）。 */
+export async function disposeAllAccountBrowsers(): Promise<void> {
+  const keys = [...accountBrowsers.keys()];
+  for (const key of keys) {
+    const [platform, ...rest] = key.split(':');
+    await disposeAccountBrowser(platform ?? '', rest.join(':'));
+  }
+}
+
 export async function getBrowser(): Promise<SharedBrowser> {
   return initLock.run(async () => {
     if (initialized && browser) {
@@ -1102,7 +1392,10 @@ export async function loadCookies(
   accountId = 'default',
   targetContext?: BrowserContext,
 ): Promise<boolean> {
-  const ctx = targetContext ?? context;
+  /* ⚠️ 默认注入**当前页面所属的 context**（2026-12-04 每账号独立浏览器）：
+   * 旧实现回落到共享 `context`，在「每个账号一个浏览器」之后会把 A 账号的 cookie
+   * 灌进共享上下文（等于没注入），页面看还是游客。 */
+  const ctx = targetContext ?? (page && !page.isClosed() ? page.context() : context);
   if (!ctx) {
     logger.warn('浏览器上下文未初始化');
     return false;
@@ -1195,15 +1488,51 @@ export async function navigateTo(
   target?: Page,
 ): Promise<void> {
   const targetPage = target ?? getPage();
+  const host = safeHost(url);
+
+  /* ⚠️ 必须容忍「导航被打断」（2026-12-04 事故）：
+   * 多平台共用一个 page，切平台时上一个站点可能正在自己跳转（deepseek 失效后
+   * `/sign_in` 一直在重定向），此时 `goto()` 会抛 `NS_BINDING_ABORTED` ——
+   * 页面**还停在别人的站点**上，之后一律「找不到输入框」，一个平台整天全挂。
+   * 这里对这类错误重试，并且**以实际 URL 为准**：只要已经落到目标域，就算成功。 */
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await targetPage.goto(url, { timeout, waitUntil: 'networkidle' });
+      logger.info(`已导航到: ${url}`);
+      if (settings.browserHumanize) await humanPause(250, 900);
+      return;
+    } catch (error) {
+      lastError = error;
+      const message = String(error);
+      const aborted = /NS_BINDING_ABORTED|navigating|interrupted|Execution context was destroyed|ERR_ABORTED/i.test(
+        message,
+      );
+      if (safeHost(targetPage.url()) === host) {
+        logger.warn(`导航被打断，但页面已落在目标站点（${targetPage.url()}）→ 视为成功`);
+        if (settings.browserHumanize) await humanPause(250, 900);
+        return;
+      }
+      if (!aborted || attempt === 2) break;
+      logger.warn(
+        `导航被中断（${message.split('\n')[0]?.slice(0, 90)}）→ 第 ${attempt + 1} 次重试`,
+      );
+      await new Promise((resolve) => {
+        setTimeout(resolve, 1200 + attempt * 800);
+      });
+    }
+  }
+
+  logger.error(`导航失败: ${String(lastError)}`);
+  throw lastError;
+}
+
+/** 取 URL 的 host（非法 URL 返回空串）。 */
+function safeHost(url: string): string {
   try {
-    await targetPage.goto(url, { timeout, waitUntil: 'networkidle' });
-    logger.info(`已导航到: ${url}`);
-    /* 页面刚 idle 就立刻输入/点击是机器节奏；真人会先看一眼再动手。
-     * 这里的停顿也顺带避开「SPA 还在挂载、输入框 DOM 尚未稳定」的竞态。 */
-    if (settings.browserHumanize) await humanPause(250, 900);
-  } catch (error) {
-    logger.error(`导航失败: ${String(error)}`);
-    throw error;
+    return new URL(url).host;
+  } catch {
+    return '';
   }
 }
 

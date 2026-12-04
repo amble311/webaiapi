@@ -26,12 +26,10 @@ import { type Page } from 'playwright';
 import { logger } from '../log/logger.js';
 import { settings } from '../config.js';
 import {
-  getBrowser,
-  getChannelPage,
+  getAccountPage,
   loadCookies,
   markAccountFailureSoft,
   navigateTo,
-  peekPage,
 } from '../browser/manager.js';
 import { loadAuth, updateAuthBearer } from '../browser/credentials.js';
 import { humanClick, humanPause, humanType } from '../browser/human.js';
@@ -312,7 +310,7 @@ export class DeepSeekBrowserProvider extends BaseProvider {
   async createConversation(): Promise<string> {
     const page = await this.ensurePage();
     await this.ensureToken(page);
-    await navigateTo(CHAT_URL);
+    await navigateTo(CHAT_URL, 60000, this.page ?? undefined);
     await sleep(1500);
     return `deepseek-${Date.now()}`;
   }
@@ -349,16 +347,9 @@ export class DeepSeekBrowserProvider extends BaseProvider {
     if (this.page && !this.page.isClosed() && !foreignPage) return this.page;
 
     if (!this.page || this.page.isClosed()) {
-      if (this.channelKey) {
-        const channelPage = await getChannelPage(this.channelKey, PLATFORM, this.accountId);
-        if (!channelPage) throw new Error('deepseek 辅助通道页面不可用');
-        this.page = channelPage;
-      } else {
-        const shared = await getBrowser();
-        if (!shared.page) throw new Error('deepseek 浏览器页面不可用');
-        this.page = peekPage();
-        if (!this.page) throw new Error('deepseek 浏览器页面不可用');
-      }
+      /* 每个账号自己的浏览器（见 manager 的 account-browser 段）：
+       * 再也不会出现「页面被别的平台导航走」的情况。 */
+      this.page = await getAccountPage(PLATFORM, this.accountId, this.channelKey);
     }
 
     const page = this.page;
@@ -369,7 +360,7 @@ export class DeepSeekBrowserProvider extends BaseProvider {
     // 页面是被别的平台导航走的 → 必须重新导航（cookie/token 都在 context 里，无需重装）。
     let needReload = foreignPage;
     if (this.cookiesLoadedFor !== this.accountId) {
-      const ok = await loadCookies(PLATFORM, this.accountId).catch(() => false);
+      const ok = await loadCookies(PLATFORM, this.accountId, page ? page.context() : undefined).catch(() => false);
       if (ok) this.cookiesLoadedFor = this.accountId;
       needReload = true;
     }
@@ -395,7 +386,7 @@ export class DeepSeekBrowserProvider extends BaseProvider {
 
     const url = page.url();
     if (needReload || !url.startsWith('http') || !url.includes('deepseek.com')) {
-      await navigateTo(CHAT_URL);
+      await navigateTo(CHAT_URL, 60000, this.page ?? undefined);
       await sleep(2000);
     }
 
@@ -442,7 +433,7 @@ export class DeepSeekBrowserProvider extends BaseProvider {
     } catch {
       // 忽略
     }
-    await navigateTo(CHAT_URL);
+    await navigateTo(CHAT_URL, 60000, this.page ?? undefined);
     await sleep(2000);
   }
 
@@ -652,7 +643,7 @@ export class DeepSeekBrowserProvider extends BaseProvider {
       }
       logger.warn('[deepseek] 页面没有输入框（登录态正常）→ 重新导航一次再试');
       try {
-        await navigateTo(CHAT_URL);
+        await navigateTo(CHAT_URL, 60000, this.page ?? undefined);
         await sleep(3000);
         await input.waitFor({ state: 'visible', timeout: 12_000 });
         visible = true;

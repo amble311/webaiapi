@@ -22,7 +22,7 @@ import { logger } from '../log/logger.js';
 import { logError } from '../log/error-log.js';
 import { evaluateFn, iife } from '../browser/js-eval.js';
 import { STEALTH_JS } from '../browser/stealth.js';
-import { disposeChannel, getChannelPage, loadCookies, peekPage } from '../browser/manager.js';
+import { disposeChannel, getAccountPage, loadCookies } from '../browser/manager.js';
 import { humanType } from '../browser/human.js';
 import { pageBelongsToPlatform } from '../browser/platforms.js';
 import { PlatformUnavailableError } from '../utils/errors.js';
@@ -701,19 +701,22 @@ export class ChatGptBrowserProvider extends BaseProvider {
       return this.page;
     }
 
-    const channelPage = await getChannelPage(this.channelKey, PLATFORM, this.accountId).catch(
-      () => null,
+    /* 每账号独立浏览器（2026-12-04）：不再回落到共享 page，
+     * 否则别家平台一导航，这边就误判「页面不可用」。 */
+    const page = await getAccountPage(PLATFORM, this.accountId, this.channelKey).catch(
+      (error: unknown) => {
+        throw new PlatformUnavailableError(
+          PLATFORM,
+          `账号浏览器启动失败：${String(error).slice(0, 120)}`,
+        );
+      },
     );
-    const page = channelPage ?? peekPage();
-    if (!page) {
-      throw new PlatformUnavailableError(PLATFORM, '浏览器页面尚未就绪（请稍后重试）');
-    }
     this.page = page;
 
     const preparedKey = `${this.accountId}`;
     if (this.preparedFor !== preparedKey) {
       // cookie（context 级）+ 启动前注入 STEALTH / 流捕获
-      await loadCookies(PLATFORM, this.accountId).catch(() => false);
+      await loadCookies(PLATFORM, this.accountId, page.context()).catch(() => false);
       try {
         await page.context().addInitScript({ content: STEALTH_JS });
         /* ⚠️ `addInitScript` 只对**新文档**生效；页面此时可能已加载完 →

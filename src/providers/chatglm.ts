@@ -22,7 +22,7 @@ import type { ElementHandle, Page } from 'playwright';
 
 import {
   accountCooldownInfo,
-  getBrowser,
+  getAccountPage,
   clearAccountRole,
   enterAccount,
   exitAccount,
@@ -33,7 +33,6 @@ import {
   isAccountBreakerOpen,
   isAccountBusy,
   loadCookies,
-  peekPage,
   markAccountFailureHard,
   markAccountFailureSoft,
   markAccountSuccess,
@@ -383,11 +382,18 @@ export class ChatGLMBrowserProvider extends BaseProvider {
       logger.warn(
         `[chatglm] 共享页面当前在 ${this.page.url()}（不属于 chatglm）→ 导航回聊天页`,
       );
+      /* ⚠️ 必须走 `navigateTo()`：它会重试「导航被打断」（上一个站点还在自己跳转时
+       * Firefox 抛 `NS_BINDING_ABORTED`）。直接 `page.goto` 失败后代码继续往下跑，
+       * 页面还停在别人站点上 → 一律「未找到输入框」，整个平台当天全挂（2026-12-04）。 */
       try {
-        await this.page.goto(CHAT_URL, { waitUntil: 'networkidle', timeout: 30000 });
+        await navigateTo(CHAT_URL, 30000, this.page);
         await sleep(2000);
       } catch (error) {
         logger.warn(`[chatglm] 导航回 chatglm 失败: ${String(error)}`);
+        throw new Error(
+          `chatglm 页面导航失败（当前页面在 ${this.page.url()}，可能是另一个平台占用/正在跳转）：` +
+            `${String(error).split('\n')[0]?.slice(0, 120)}`,
+        );
       }
       // 页面被换掉了：网页会话复用与注入标记全部作废
       this.sessionKey = null;
@@ -398,12 +404,12 @@ export class ChatGLMBrowserProvider extends BaseProvider {
     if (!this.page) {
       logger.info('[chatglm] _ensure_initialized(): 初始化浏览器...');
 
-      // 回到共享页面（平台独立页面方案实测会让 chatglm 无法发送，已回退）
-      await getBrowser();
-      this.page = peekPage();
-      if (!this.page) throw new Error('浏览器页面不可用');
+      /* 每个账号**自己的浏览器进程 + 档案**（2026-12-04 架构调整）：
+       * 不再与其他平台抢同一个 page —— 之前 deepseek 停在 /sign_in 时，
+       * 这里 goto 会被它的跳转打断（NS_BINDING_ABORTED），chatglm 整天全挂。 */
+      this.page = await getAccountPage(PLATFORM, this.accountId, this.channelKey);
 
-      await navigateTo(CHAT_URL);
+      await navigateTo(CHAT_URL, 60000, this.page);
       await sleep(2000);
 
       // 说明：https://chatglm.cn/main/chat 会自动重定向到
@@ -433,7 +439,7 @@ export class ChatGLMBrowserProvider extends BaseProvider {
       // ⚠️ 必须带上 `this.accountId`：主通道的账号是**启动时随机分配**的
       //    （见 `ModelRouter._pickRandomMainAccount`），写死默认账号会把
       //    另一个账号的 Cookie 注入全局 context → 页面身份与 provider 认知不一致。
-      if (await loadCookies(PLATFORM, this.accountId)) {
+      if (await loadCookies(PLATFORM, this.accountId, this.page ? this.page.context() : undefined)) {
         this.cookiesLoaded = true;
         try {
           await this.page?.goto(CHAT_URL, { waitUntil: 'networkidle', timeout: 30000 });
@@ -562,12 +568,12 @@ export class ChatGLMBrowserProvider extends BaseProvider {
     }
 
     try {
-      const { page } = await getBrowser();
-
-      // 2) 与全局页面保持同步。浏览器可能被重建，此时 this.page 是失效句柄。
+      // 2) 用**本账号自己的**页面（每账号独立浏览器，见 manager 的 account-browser 段）。
+      //    账号浏览器被回收后句柄会失效，这里重新取一次并重置状态。
+      const page = await getAccountPage(PLATFORM, this.accountId, this.channelKey);
       if (this.page !== page) {
         if (this.page !== null) {
-          logger.warn('[chatglm] 页面句柄已变化（浏览器被重建），同步为新页面并重置状态');
+          logger.warn('[chatglm] 账号浏览器页面已重建，同步为新页面并重置状态');
         }
         this.page = page;
         this.cookiesLoaded = false;
@@ -601,7 +607,7 @@ export class ChatGLMBrowserProvider extends BaseProvider {
        * 所以刚加载完必须重新导航一次。
        */
       if (!this.cookiesLoaded) {
-        if (await loadCookies(PLATFORM, this.accountId)) {
+        if (await loadCookies(PLATFORM, this.accountId, this.page ? this.page.context() : undefined)) {
           this.cookiesLoaded = true;
           needNav = true; // 必须重新导航，Cookie 才会生效
           logger.info('[chatglm] 已注入登录凭证（登录检查路径），将重新加载页面');
@@ -614,7 +620,7 @@ export class ChatGLMBrowserProvider extends BaseProvider {
       }
 
       if (needNav) {
-        await navigateTo(CHAT_URL);
+        await navigateTo(CHAT_URL, 60000, this.page);
         try {
           await page.waitForLoadState('load', { timeout: 30000 });
         } catch {

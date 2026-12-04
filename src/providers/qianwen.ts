@@ -26,11 +26,9 @@ import { type Locator, type Page } from 'playwright';
 import { logger } from '../log/logger.js';
 import { settings } from '../config.js';
 import {
-  getBrowser,
-  getChannelPage,
+  getAccountPage,
   markAccountFailureSoft,
   navigateTo,
-  peekPage,
 } from '../browser/manager.js';
 import { humanClick, humanPause, humanType } from '../browser/human.js';
 import { pageBelongsToPlatform } from '../browser/platforms.js';
@@ -216,7 +214,7 @@ export class QianwenBrowserProvider extends BaseProvider {
          * 错误不会被这里吞掉 —— 它们有自己的文案，不含「没有任何流」。 */
         if (!String(error).includes('内没有任何流')) throw error;
         logger.warn(`[qianwen] 首次发送没有流 → 重载页面后重试一次: ${String(error).slice(0, 100)}`);
-        await navigateTo(CHAT_URL);
+        await navigateTo(CHAT_URL, 60000, page);
         await sleep(2500);
         await this.prepareCapture(page);
         await this.sendMessage(page, text);
@@ -231,7 +229,7 @@ export class QianwenBrowserProvider extends BaseProvider {
 
   async createConversation(): Promise<string> {
     await this.ensurePage();
-    await navigateTo(CHAT_URL);
+    await navigateTo(CHAT_URL, 60000, this.page ?? undefined);
     await sleep(1200);
     return `qianwen-${Date.now()}`;
   }
@@ -256,19 +254,13 @@ export class QianwenBrowserProvider extends BaseProvider {
     if (this.page && !this.page.isClosed() && !foreign) return this.page;
 
     if (!this.page || this.page.isClosed()) {
-      if (this.channelKey) {
-        const channelPage = await getChannelPage(this.channelKey, PLATFORM, this.accountId);
-        if (!channelPage) throw new Error('qianwen 辅助通道页面不可用');
-        this.page = channelPage;
-      } else {
-        await getBrowser();
-        this.page = peekPage();
-        if (!this.page) throw new Error('浏览器页面不可用');
-      }
+      /* 每账号独立浏览器（2026-12-04）：通义对「同一 tab 反复切站点」很敏感，
+       * 独立进程后它看到的是一台稳定设备上的一个稳定浏览器。 */
+      this.page = await getAccountPage(PLATFORM, this.accountId, this.channelKey);
     }
 
     if (!pageBelongsToPlatform(PLATFORM, this.page.url())) {
-      await navigateTo(CHAT_URL);
+      await navigateTo(CHAT_URL, 60000, this.page ?? undefined);
       await sleep(2500);
     }
     return this.page;
